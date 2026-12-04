@@ -38,6 +38,7 @@ export interface AgentMachine {
   host: string
   port: string
   user: string
+  authMode?: 'password' | 'key'
   proxy: { mode: string; url: string }
   connected: boolean
   connecting?: boolean
@@ -50,6 +51,7 @@ export interface MachineInput {
   host: string
   port: string
   user: string
+  authMode: 'password' | 'key'
   password: string
   proxy: { mode: string; url: string; clearCredentials?: boolean }
 }

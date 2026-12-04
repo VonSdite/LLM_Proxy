@@ -175,7 +175,7 @@ decoder
   - 状态文件位于数据库同级目录的 `agent-config/state.json`，保存机器、已确认主机指纹、自定义路径及受管字段摘要
   - JSONC、TOML 与 dotenv 局部编辑、本机原子替换、SSH 主机验证及 SFTP 文件访问分别承担格式与传输职责
   - SSH 支持直连、进程系统代理及 HTTP / HTTPS CONNECT、SOCKS5、SOCKS5h 自定义代理；HTTPS 代理校验证书
-  - SSH 密码与代理凭据按浏览器在内存中暂存，登记文件中的代理地址移除认证信息；机器保存请求的 `proxy.clearCredentials=true` 表示显式移除当前会话的代理认证，SSH 密码仍按原规则保留
+  - SSH 密码与代理凭据按浏览器在内存中暂存，登记文件中的代理地址移除认证信息；机器保存请求的 `proxy.clearCredentials=true` 表示显式移除当前会话的代理认证。机器登记的 `authMode` 默认为 `password`，空密码仅尝试免认证或空密码；`key` 使用 SSH Agent / 默认密钥并清除暂存密码。保存与连接请求省略 `password` 时复用暂存值，显式空字符串覆盖暂存密码
 - `ProxyController`
   - 根据当前 route family 选择下游接口协议
   - 根据 `client_ip.real_ip_enabled` 和 `client_ip.real_ip_header` 解析白名单、模型权限、统计和 trace 使用的客户端 IP

@@ -18,6 +18,7 @@ from urllib.request import getproxies, proxy_bypass
 
 import paramiko
 import socks
+from paramiko.auth_strategy import AuthStrategy, NoneAuth, Password
 
 from ..utils.blocking_io import blocking_io
 
@@ -300,19 +301,29 @@ def connect_ssh(
                 )
 
     client.set_missing_host_key_policy(CheckHostKey())
+    use_keys = machine.get("authMode", "password") == "key"
+
+    class EmptyPasswordAuth(AuthStrategy):
+        """兼容允许免认证或空密码的 SSH 服务器，仅尝试这两种方式。"""
+
+        def get_sources(self):
+            yield NoneAuth(machine["user"])
+            yield Password(machine["user"], lambda: "")
+
     stream = proxy_socket(machine["host"], int(machine["port"]), machine["proxy"]["mode"], proxy_url)
     try:
         client.connect(
             machine["host"],
             port=int(machine["port"]),
             username=machine["user"],
-            password=password or None,
+            password=None if use_keys else password,
             sock=stream,
             timeout=CONNECT_TIMEOUT,
             banner_timeout=CONNECT_TIMEOUT,
             auth_timeout=CONNECT_TIMEOUT,
-            allow_agent=not bool(password),
-            look_for_keys=not bool(password),
+            allow_agent=use_keys,
+            look_for_keys=use_keys,
+            auth_strategy=EmptyPasswordAuth(ssh_config=None) if not use_keys and password == "" else None,
         )
         key = client.get_transport().get_remote_server_key()
         fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")

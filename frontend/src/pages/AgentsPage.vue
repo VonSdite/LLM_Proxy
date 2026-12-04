@@ -21,6 +21,7 @@ import {
   UiIconButton,
   UiInput,
   UiSegmented,
+  UiTooltip,
   notify,
 } from '@/components/ui'
 import { useAgentWorkspace } from '@/features/agents/useAgentWorkspace'
@@ -107,13 +108,17 @@ const addressOptions = computed(() => {
     ]),
   ].map((value) => ({ value, label: value }))
 })
-const unreachable = computed(
-  () =>
-    machine.value &&
-    !machine.value.local &&
-    ownService.value &&
-    ['', '127.0.0.1', '::1', 'localhost'].includes(bootstrap.value?.serverHost || ''),
-)
+const unreachable = computed(() => {
+  const context = bootstrap.value
+  const target = machine.value
+  const url = draft.value?.baseUrl
+  if (!context || !target || !url || !ownService.value) return false
+  const listenHost = context.serverHost || '127.0.0.1'
+  if (!['127.0.0.1', '::1', 'localhost'].includes(listenHost)) return false
+  return (
+    !target.local || !['localhost', listenHost, `[${listenHost}]`].includes(new URL(url).hostname)
+  )
+})
 const editorLanguage = computed(() => {
   if (!raw.value) return 'json'
   const format = definition.value?.fileFormats?.[raw.value.source.target]
@@ -390,21 +395,26 @@ function trustHost() {
                     '填写目标 Agent 实际能访问的模型服务地址。Claude 通常使用根地址，Codex / opencode 使用带 /v1 的基础地址，不填写 /chat/completions 等请求端点。',
                     '本服务地址使用模型下拉；外部地址手动填写该服务的模型 ID。远程 Agent 的 127.0.0.1 指远程机器自身，应选择它能访问的网卡或域名地址。',
                     ...agentVersionHelp(activeAgent, 'baseUrl'),
-                    ...(unreachable
-                      ? [
-                          '当前 LLM Proxy 仅监听回环地址，远程机器可能无法直连。可在系统设置调整监听地址并重启，或填写远程可达的反向代理地址。',
-                        ]
-                      : []),
                   ]"
                 >
                   <template #label>
-                    <UiIcon
+                    <UiTooltip
                       v-if="unreachable"
-                      name="alert"
-                      class="danger"
-                      :size="14"
-                      aria-label="本服务仅监听回环地址，远程机器可能无法访问"
-                    />
+                      :text="
+                        machine?.local
+                          ? '当前 LLM Proxy 仅监听回环地址，本机也不能通过网卡 IP 直连。请使用与监听地址一致的回环地址，或在系统设置调整监听地址；通过反向代理访问时需确认转发可达。'
+                          : '当前 LLM Proxy 仅监听回环地址，远程机器可能无法直连。可在系统设置调整监听地址，或填写远程可达的反向代理地址。'
+                      "
+                    >
+                      <span
+                        class="agent-address-warning danger"
+                        tabindex="0"
+                        role="img"
+                        aria-label="本服务仅监听回环地址，当前 API 地址可能无法访问"
+                      >
+                        <UiIcon name="alert" :size="14" />
+                      </span>
+                    </UiTooltip>
                   </template>
                   <UiCombobox
                     :model-value="draft.baseUrl"
@@ -644,6 +654,11 @@ function trustHost() {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--space-3);
+}
+
+.agent-address-warning {
+  display: inline-flex;
+  align-items: center;
 }
 
 .agent-tab-actions {

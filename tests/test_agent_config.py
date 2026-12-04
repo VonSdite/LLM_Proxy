@@ -1277,7 +1277,7 @@ class AgentConfigServiceTests(AgentConfigFixture):
             "proxy": {"mode": "custom", "url": "http://u:p%2540ss@proxy.test:8080"},
         }
         machine = self.service.save_machine(self.owner, payload)
-        payload["password"] = ""
+        payload.pop("password")
         payload["proxy"] = {"mode": "custom", "url": "http://proxy.test:8080"}
         retained = self.service.save_machine(self.owner, payload, machine["id"])
         self.assertEqual("http://u:p%2540ss@proxy.test:8080", retained["proxy"]["url"])
@@ -1288,6 +1288,38 @@ class AgentConfigServiceTests(AgentConfigFixture):
         self.assertEqual("http://proxy.test:8080", credentials["proxy_url"])
         self.assertEqual("ssh-secret", credentials["password"])
         self.assertNotIn("clearCredentials", self.service.repository.path.read_text())
+
+    def test_explicit_empty_password_replaces_cached_password_on_save_and_connect(self):
+        payload = {"host": "server.test", "user": "user", "password": "ssh-secret"}
+        machine = self.service.save_machine(self.owner, payload)
+        self.assertEqual("password", machine["authMode"])
+        for operation in ("save", "connect"):
+            with self.subTest(operation=operation):
+                self.service.save_machine(self.owner, payload, machine["id"])
+                if operation == "save":
+                    self.service.save_machine(self.owner, {**payload, "password": ""}, machine["id"])
+                with (
+                    patch(
+                        "src.services.agent_config_service.connect_ssh", return_value=(Mock(), "fingerprint")
+                    ) as connect,
+                    patch.object(self.service, "snapshot", return_value={}),
+                ):
+                    self.service.connect(self.owner, machine["id"], {"password": ""} if operation == "connect" else {})
+                    self.assertEqual("", connect.call_args.args[1])
+                self.assertEqual("", self.service.credentials[(self.owner, machine["id"])]["password"])
+        self.assertNotIn("ssh-secret", self.service.repository.path.read_text())
+
+    def test_ssh_auth_mode_is_validated_and_persisted_without_password(self):
+        payload = {"host": "server.test", "user": "user", "authMode": "key", "password": "ignored-secret"}
+        machine = self.service.save_machine(self.owner, payload)
+        self.assertEqual("", self.service.credentials[(self.owner, machine["id"])]["password"])
+        restarted = make_service(self.directory)
+        self.addCleanup(restarted.close)
+        self.assertEqual("key", restarted.list_machines(self.owner)[1]["authMode"])
+        self.assertNotIn("ignored-secret", self.service.repository.path.read_text())
+        with self.assertRaises(AgentConfigError):
+            self.service.save_machine(self.owner, {**payload, "authMode": "invalid"}, machine["id"])
+        self.assertEqual("key", self.service.list_machines(self.owner)[1]["authMode"])
 
     def test_bootstrap_uses_public_models_and_downstream_keys(self):
         result = self.service.bootstrap(self.owner, "https://proxy.test")

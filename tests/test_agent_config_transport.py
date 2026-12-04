@@ -101,11 +101,26 @@ class DiskSftp(paramiko.SFTPServerInterface):
 
 
 class PasswordServer(paramiko.ServerInterface):
+    def __init__(self, password="test-password", *, allow_none=False, public_key=None):
+        self.password = password
+        self.allow_none = allow_none
+        self.public_key = public_key
+        self.attempts = []
+
+    def check_auth_none(self, username):
+        self.attempts.append("none")
+        return paramiko.AUTH_SUCCESSFUL if username == "agent" and self.allow_none else paramiko.AUTH_FAILED
+
     def check_auth_password(self, username, password):
-        return paramiko.AUTH_SUCCESSFUL if (username, password) == ("agent", "test-password") else paramiko.AUTH_FAILED
+        self.attempts.append("password")
+        return paramiko.AUTH_SUCCESSFUL if (username, password) == ("agent", self.password) else paramiko.AUTH_FAILED
+
+    def check_auth_publickey(self, username, key):
+        self.attempts.append("publickey")
+        return paramiko.AUTH_SUCCESSFUL if username == "agent" and key == self.public_key else paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
-        return "password"
+        return "password,publickey" if self.public_key else "password"
 
     def check_channel_request(self, kind, channel_id):
         return paramiko.OPEN_SUCCEEDED if kind == "session" else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
@@ -116,6 +131,7 @@ class SshServer:
         self.root = Path(root)
         (self.root / "srv/custom-home").mkdir(parents=True)
         self.key = paramiko.RSAKey.generate(2048)
+        self.auth = PasswordServer()
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen()
@@ -143,7 +159,7 @@ class SshServer:
             transport.add_server_key(self.key)
             transport.set_subsystem_handler("sftp", paramiko.SFTPServer, DiskSftp, root=self.root)
             try:
-                transport.start_server(server=PasswordServer())
+                transport.start_server(server=self.auth)
             except (OSError, EOFError, paramiko.SSHException):
                 transport.close()
 
@@ -394,6 +410,44 @@ class AgentConfigTransportTests(unittest.TestCase):
     def test_authentication_failure(self):
         with self.assertRaises(paramiko.AuthenticationException):
             connect_ssh(self.server.machine(), "wrong-password")
+
+    def test_empty_password_connects_without_ssh_keys_or_agent(self):
+        self.server.auth = PasswordServer(password="")
+        with (
+            patch("paramiko.client.Agent", side_effect=AssertionError("SSH Agent must not be used")),
+            patch.object(
+                paramiko.SSHClient, "_key_from_filepath", side_effect=AssertionError("SSH keys must not be used")
+            ),
+        ):
+            files, _ = connect_ssh(self.server.machine(), "")
+        self.addCleanup(files.close)
+        files.write(files.resolve("~/empty-password.json"), b"{}\n")
+        self.assertEqual(b"{}\n", files.read(files.resolve("~/empty-password.json")))
+        self.assertEqual(["none", "password"], self.server.auth.attempts)
+
+    def test_empty_password_supports_server_without_authentication(self):
+        self.server.auth = PasswordServer(allow_none=True)
+        files, _ = connect_ssh(self.server.machine(), "")
+        self.addCleanup(files.close)
+        self.assertTrue(files.alive())
+        self.assertEqual(["none"], self.server.auth.attempts)
+
+    def test_empty_password_rejected_without_falling_back_to_keys(self):
+        self.server.auth.public_key = self.server.key
+        with patch("paramiko.client.Agent", side_effect=AssertionError("SSH Agent must not be used")):
+            with self.assertRaises(paramiko.AuthenticationException):
+                connect_ssh(self.server.machine(), "")
+        self.assertEqual(["none", "password"], self.server.auth.attempts)
+
+    def test_explicit_key_mode_uses_ssh_agent_without_password(self):
+        self.server.auth.public_key = self.server.key
+        machine = {**self.server.machine(), "authMode": "key"}
+        with patch("paramiko.client.Agent") as agent:
+            agent.return_value.get_keys.return_value = [self.server.key]
+            files, _ = connect_ssh(machine, "ignored-password")
+        self.addCleanup(files.close)
+        self.assertTrue(files.alive())
+        self.assertEqual(["publickey"], self.server.auth.attempts)
 
     def test_system_proxy_selection_and_direct_bypass(self):
         proxy = TunnelProxy("http")

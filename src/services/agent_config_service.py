@@ -223,6 +223,9 @@ class AgentConfigService:
             if machine_id == "local":
                 raise AgentConfigError("本机配置不可作为 SSH 机器修改")
             previous = self._machine(machine_id) if machine_id else None
+            auth_mode = payload.get("authMode", (previous or {}).get("authMode", "password"))
+            if auth_mode not in ("password", "key"):
+                raise AgentConfigError("请选择有效的 SSH 认证方式")
             host = str(payload.get("host") or "").strip().strip("[]")
             user = str(payload.get("user") or "").strip()
             if (
@@ -257,6 +260,7 @@ class AgentConfigService:
                 "host": host,
                 "port": str(port),
                 "user": user,
+                "authMode": auth_mode,
                 "local": False,
                 "proxy": {"mode": proxy_mode, "url": public_proxy_url(proxy_url) if proxy_url else ""},
             }
@@ -274,7 +278,9 @@ class AgentConfigService:
                     if key[1] == machine_id:
                         self.credentials.pop(key)
             credentials = self.credentials.get((owner, machine_id), {})
-            password = str(payload.get("password") or credentials.get("password") or "")
+            password = str(payload.get("password", credentials.get("password", "")) or "")
+            if auth_mode == "key":
+                password = ""
             if (
                 proxy.get("clearCredentials") is not True
                 and proxy_url
@@ -314,7 +320,9 @@ class AgentConfigService:
                 return self.snapshot(owner, machine_id)
             self.disconnect(owner, machine_id)
             credentials = self.credentials.get((owner, machine_id), {})
-            password = str(payload.get("password") or credentials.get("password") or "")
+            password = str(payload.get("password", credentials.get("password", "")) or "")
+            if machine.get("authMode") == "key":
+                password = ""
             proxy_url = str(payload.get("proxyUrl") or credentials.get("proxy_url") or machine["proxy"]["url"])
             try:
                 files, fingerprint = connect_ssh(

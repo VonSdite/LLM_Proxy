@@ -91,7 +91,7 @@ test('Claude Fable 独立回显与选择，并参与一键模型设置', async (
     .screenshot({ path: testInfo.outputPath('claude-fable.png') })
 })
 
-test('SSH 必填字段标红，代理、主机指纹、连接与断开使用当前机器', async ({ page }) => {
+test('SSH 必填字段标红，代理、主机指纹、连接与断开使用当前机器', async ({ page }, testInfo) => {
   const fixture = await mockAdmin(page)
   const machine: AgentMachine = {
     id: 'remote',
@@ -160,10 +160,20 @@ test('SSH 必填字段标红，代理、主机指纹、连接与断开使用当�
   await expect(page.getByText('连接后编辑配置')).toBeVisible()
   await fingerprint.getByRole('button', { name: '信任并连接' }).click()
   await expect(page.getByRole('combobox', { name: 'API 地址', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'API 地址说明', exact: true }).hover()
+  await expect(page.locator('.ui-help-content')).not.toContainText('仅监听回环地址')
+  const warning = page.getByRole('img', { name: '本服务仅监听回环地址，当前 API 地址可能无法访问' })
+  await warning.hover()
+  await expect(page.getByRole('tooltip')).toContainText('当前 LLM Proxy 仅监听回环地址')
+  await expect(page.getByRole('tooltip')).toContainText('反向代理地址')
+  await page
+    .locator('.ui-tooltip')
+    .screenshot({ path: testInfo.outputPath('api-address-warning.png') })
   expect(saved).toMatchObject({
     host: machine.host,
     port: machine.port,
     user: 'dev',
+    authMode: 'password',
     password: 'session-only-password',
     proxy: machine.proxy,
   })
@@ -176,10 +186,29 @@ test('SSH 必填字段标红，代理、主机指纹、连接与断开使用当�
     'aria-pressed',
     'true',
   )
+  const address = page.getByRole('combobox', { name: 'API 地址', exact: true })
+  await expect(warning).not.toBeVisible()
+  await address.fill(`http://${fixture.agent.interfaces[0]!.ip}:${fixture.agent.serverPort}`)
+  await address.press('Tab')
+  await expect(warning).toBeVisible()
+  await warning.hover()
+  await expect(page.getByRole('tooltip')).toContainText('本机也不能通过网卡 IP 直连')
+  await page
+    .locator('.ui-tooltip')
+    .screenshot({ path: testInfo.outputPath('local-api-address-warning.png') })
+  await address.fill(`http://127.0.0.1:${fixture.agent.serverPort}`)
+  await address.press('Tab')
+  await expect(warning).not.toBeVisible()
+  await address.fill('https://api.example.com/v1')
+  await address.press('Tab')
+  await expect(warning).not.toBeVisible()
 })
 
 for (const protocol of ['http', 'https']) {
-  test(`SSH 保存 ${protocol.toUpperCase()} 代理且密码留空可使用密钥`, async ({ page }) => {
+  const authMode = protocol === 'http' ? 'password' : 'key'
+  test(`SSH 保存 ${protocol.toUpperCase()} 代理并使用${authMode === 'password' ? '空密码' : '显式密钥'}认证`, async ({
+    page,
+  }, testInfo) => {
     const fixture = await mockAdmin(page)
     let saved: unknown
     await page.route('**/api/agent-config/machines', async (route) => {
@@ -201,6 +230,20 @@ for (const protocol of ['http', 'https']) {
     const dialog = page.getByRole('dialog')
     await dialog.getByRole('textbox', { name: 'IP / 主机名', exact: true }).fill('192.0.2.20')
     await dialog.getByRole('textbox', { name: 'SSH 用户', exact: true }).fill('dev')
+    await expect(dialog.getByRole('combobox', { name: 'SSH 认证', exact: true })).toHaveText(
+      '密码（可留空）',
+    )
+    await expect(dialog.getByRole('textbox', { name: 'SSH 密码', exact: true })).toHaveAttribute(
+      'placeholder',
+      '留空使用空密码',
+    )
+    if (authMode === 'key') {
+      await dialog.getByRole('combobox', { name: 'SSH 认证', exact: true }).click()
+      await page.getByRole('option', { name: 'SSH 密钥', exact: true }).click()
+      await expect(dialog.getByRole('textbox', { name: 'SSH 密码', exact: true })).not.toBeVisible()
+    } else {
+      await dialog.screenshot({ path: testInfo.outputPath('ssh-empty-password.png') })
+    }
     await dialog.getByRole('combobox', { name: '连接方式', exact: true }).click()
     await page.getByRole('option', { name: '自定义代理', exact: true }).click()
     await dialog
@@ -214,6 +257,7 @@ for (const protocol of ['http', 'https']) {
     await dialog.getByRole('button', { name: '保存', exact: true }).click()
     await expect(dialog).not.toBeVisible()
     expect(saved).toMatchObject({
+      authMode,
       password: '',
       proxy: { mode: 'custom', url: `${protocol}://u%3Aname:p%40%2F%23%3F%2540@127.0.0.1:8088` },
     })

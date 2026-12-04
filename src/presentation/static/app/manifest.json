@@ -153,7 +153,7 @@
     ]
   },
   "src/pages/AgentsPage.vue": {
-    "file": "assets/AgentsPage-CiKzUOMY.js",
+    "file": "assets/AgentsPage-BGd17k8W.js",
     "name": "AgentsPage",
     "src": "src/pages/AgentsPage.vue",
     "isDynamicEntry": true,
@@ -164,7 +164,7 @@
       "_ProxySettings-D_PvPLib.js"
     ],
     "css": [
-      "assets/AgentsPage-BSAO04cR.css"
+      "assets/AgentsPage-9ElVfDs4.css"
     ]
   },
   "src/pages/ApiKeysPage.vue": {

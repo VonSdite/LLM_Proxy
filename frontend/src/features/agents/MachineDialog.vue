@@ -3,7 +3,15 @@ import { useDraftChanges } from '@/features/shared/useDraftChanges'
 import { nextTick, reactive, ref } from 'vue'
 import type { AgentMachine, MachineInput } from '@/api/agents'
 import { errorMessage } from '@/api/client'
-import { UiAlert, UiButton, UiDialog, UiField, UiInput, UiSecretInput } from '@/components/ui'
+import {
+  UiAlert,
+  UiButton,
+  UiDialog,
+  UiField,
+  UiInput,
+  UiSecretInput,
+  UiSelect,
+} from '@/components/ui'
 import ProxySettings from '@/features/shared/ProxySettings.vue'
 import { splitProxyUrl } from '@/features/shared/proxy'
 const props = defineProps<{
@@ -17,6 +25,7 @@ const draft = reactive<MachineInput>({
   host: props.machine?.host || '',
   port: props.machine?.port || '22',
   user: props.machine?.user || '',
+  authMode: props.machine?.authMode || 'password',
   password: '',
   proxy: { mode: props.machine?.proxy.mode || 'direct', url: props.machine?.proxy.url || '' },
 })
@@ -54,6 +63,7 @@ async function submit(connect: boolean) {
     const id = await props.save(
       {
         ...draft,
+        password: draft.authMode === 'password' ? draft.password : '',
         proxy: {
           ...draft.proxy,
           url: draft.proxy.mode === 'custom' ? draft.proxy.url : '',
@@ -114,14 +124,25 @@ const dirty = useDraftChanges(() => draft)
           <UiInput v-model="draft.user" :disabled="busy" autocomplete="off" data-lpignore="true" />
         </UiField>
         <UiField
-          label="SSH 密码"
-          help="留空优先使用当前会话已暂存的密码，否则尝试运行 LLM Proxy 的机器上的 SSH 密钥或 SSH Agent。凭据只在服务端当前会话内存中暂存，不写入机器列表；服务重启或会话过期后需重新提供。"
+          label="SSH 认证"
+          help="密码认证支持空密码，不尝试 SSH 密钥。选择 SSH 密钥时，使用运行 LLM Proxy 的机器上的默认密钥或 SSH Agent。"
         >
-          <UiSecretInput
-            v-model="draft.password"
+          <UiSelect
+            :model-value="draft.authMode"
             :disabled="busy"
-            placeholder="留空使用 SSH 密钥"
+            :options="[
+              { value: 'password', label: '密码（可留空）' },
+              { value: 'key', label: 'SSH 密钥' },
+            ]"
+            @update:model-value="draft.authMode = $event === 'key' ? 'key' : 'password'"
           />
+        </UiField>
+        <UiField
+          v-if="draft.authMode === 'password'"
+          label="SSH 密码"
+          help="留空即使用空密码，需要 SSH 服务器允许。编辑机器时请重新填写密码，保存空值会清除当前会话暂存的密码。凭据只在服务端当前会话内存中暂存，不写入机器列表；服务重启或会话过期后需重新提供。"
+        >
+          <UiSecretInput v-model="draft.password" :disabled="busy" placeholder="留空使用空密码" />
         </UiField>
         <ProxySettings
           v-model:mode="draft.proxy.mode"
