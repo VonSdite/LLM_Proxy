@@ -125,6 +125,21 @@ class DatabaseConcurrencyTests(unittest.TestCase):
 
 
 class AsyncLoggingTests(unittest.TestCase):
+    def test_handler_supports_context_and_explicit_lock_protocols(self) -> None:
+        queue = LogQueue()
+        handler = AsyncLogHandler(queue)
+        self.addCleanup(handler.close)
+        record = logging.makeLogRecord({"name": "app", "msg": "compatible %s", "args": ("record",)})
+        # 3.14 的 Handler.handle 直接进入锁上下文；旧版本显式获取和释放。
+        handler.acquire()
+        try:
+            with handler.lock:
+                self.assertTrue(handler.handle(record))
+        finally:
+            handler.release()
+        handler._at_fork_reinit()
+        self.assertEqual("compatible record", queue.get(False).getMessage())
+
     def test_queue_bounds_records_and_bytes_without_waiting(self) -> None:
         record = logging.makeLogRecord({"name": "app", "msg": "example"})
         queue = LogQueue(max_records=1)

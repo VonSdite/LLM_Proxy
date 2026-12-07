@@ -71,13 +71,33 @@ class LogQueue:
             self._queue.put((None, 0))
 
 
+class _NoOpHandlerLock:
+    """兼容 logging 的锁协议，格式化和入队阶段不持有额外互斥锁。"""
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        return True
+
+    def release(self) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        pass
+
+    def _at_fork_reinit(self) -> None:
+        pass
+
+
 class AsyncLogHandler(QueueHandler):
     """将格式化后的日志放入原生线程队列。"""
 
     def createLock(self) -> None:
         # 独立记录的格式化不需要 handler 锁，队列自身负责线程同步。
         # 原生 handler 锁会阻止正在被请求协程等待的 I/O 线程输出日志。
-        self.lock = None
+        # Python 3.14 的 Handler.handle 使用 with self.lock，需要保留锁协议。
+        self.lock = _NoOpHandlerLock()
 
 
 class NativeLogListener(QueueListener):
