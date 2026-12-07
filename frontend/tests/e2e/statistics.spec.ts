@@ -1,6 +1,65 @@
 import { expect, test } from '../browser-test'
 import { mockAdmin } from '../browser-fixtures'
 
+test('失败请求保留，零请求补充行隐藏且上游合计包含其失败与异常', async ({ page }, testInfo) => {
+  await mockAdmin(page)
+  await page.route('**/api/statistics?*', (route) =>
+    route.fulfill({
+      json: [
+        {
+          request_model: 'demo-model',
+          target_model_id: 'demo-model',
+          response_model: 'actual-model',
+          request_count: 1,
+          total_tokens: 120,
+          prompt_tokens: 100,
+          completion_tokens: 20,
+          upstream_success_count: 1,
+          upstream_success_rate: 1,
+        },
+        { request_model: 'demo-model', request_count: 16, response_model: null },
+        {
+          request_model: 'demo-model',
+          target_model_id: 'retry-target',
+          request_count: 0,
+          upstream_error_count: 1,
+          upstream_exception_count: 6,
+          upstream_success_rate: 0,
+        },
+      ].map((row) => ({
+        total_tokens: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cache_read_input_tokens: 0,
+        cache_usage_status: 'unknown',
+        cache_hit_rate: null,
+        username: 'demo',
+        ip_address: '192.0.2.10',
+        ...row,
+      })),
+    }),
+  )
+  await page.goto('/statistics')
+  await page.getByRole('tab', { name: '用量', exact: true }).click()
+  await expect(page.locator('tbody tr')).toHaveCount(2)
+  const failed = page
+    .locator('tbody tr')
+    .filter({ has: page.getByRole('cell', { name: '16', exact: true }) })
+  await expect(failed.getByRole('cell', { name: '未知', exact: true })).toHaveCount(2)
+  await expect(page.getByText('retry-target', { exact: true })).toHaveCount(0)
+  await expect(page.locator('tfoot')).toContainText('17')
+  const rate = page.getByLabel('合计上游成功率', { exact: true })
+  await expect(rate).toHaveText('50.0%')
+  await rate.hover()
+  await expect(page.getByRole('tooltip')).toContainText('上游成功 1 · 上游失败 1 · 异常 6')
+  await page.mouse.move(0, 0)
+  await rate.press('Shift+Tab')
+  await page.keyboard.press('Tab')
+  await expect(rate).toBeFocused()
+  await expect(page.getByRole('tooltip')).toContainText('上游成功 1 · 上游失败 1 · 异常 6')
+  await page.screenshot({ path: testInfo.outputPath('usage-failures.png') })
+})
+
 test('请求明细保留完整单行时间，自适应模型列并保留手动列宽', async ({ page }) => {
   await mockAdmin(page)
   await page.addInitScript(() => {

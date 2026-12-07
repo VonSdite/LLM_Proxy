@@ -15,6 +15,8 @@ import {
   tokenKeys,
   totals,
   tpsUnavailableHelp,
+  upstreamSummary,
+  visibleStatisticsRows,
 } from './statistics'
 const props = defineProps<{
   rows: UsageRow[]
@@ -25,10 +27,12 @@ const props = defineProps<{
 const emit = defineEmits<{ 'update:sort': [value: TableSort]; model: [value: string] }>()
 const footer = computed(() => totals(props.rows, props.view))
 const columns = computed(() => statisticsColumns(props.rows, props.view))
+const visibleRows = computed(() => visibleStatisticsRows(props.rows, props.view))
+const upstreamTotal = computed(() => upstreamSummary(props.rows))
 </script>
 <template>
   <UiTable
-    :rows="rows"
+    :rows="visibleRows"
     :columns="columns"
     adaptive
     compact
@@ -38,7 +42,7 @@ const columns = computed(() => statisticsColumns(props.rows, props.view))
     :manual-sorting="!['models', 'model_usage', 'response_model_usage', 'ip_usage'].includes(view)"
     :footer="footer"
     :storage-key="`statistics-${view}`"
-    empty="该时间范围内没有请求"
+    :empty="view === 'logs' ? '该时间范围内没有请求' : '该时间范围内没有可展示的用量'"
     @update:sort="emit('update:sort', $event)"
   >
     <template #cell-request_model="{ row }">
@@ -98,9 +102,7 @@ const columns = computed(() => statisticsColumns(props.rows, props.view))
       </div>
     </template>
     <template #cell-upstream_success_rate="{ row }">
-      <UiTooltip
-        :text="`上游成功 ${number(row.upstream_success_count)} · 上游失败 ${number(row.upstream_error_count)} · 异常 ${number(row.upstream_exception_count)} · 中止 ${number(row.upstream_cancelled_count)} · 未知 ${number(row.upstream_unknown_count)}`"
-      >
+      <UiTooltip :text="upstreamSummary([row])">
         <span
           class="statistics-rate"
           :class="{ 'statistics-rate--failed': (row.upstream_error_count || 0) > 0 }"
@@ -171,7 +173,13 @@ const columns = computed(() => statisticsColumns(props.rows, props.view))
       <span class="statistics-measure">{{ row.last_request_date || '—' }}</span>
     </template>
     <template v-for="column in columns" :key="column.key" #[`footer-${column.key}`]="{ value }">
-      <span class="statistics-measure">{{ value }}</span>
+      <UiTooltip
+        v-if="column.key === 'upstream_success_rate'"
+        :text="`${upstreamTotal}。包含未单列的上游调用。`"
+      >
+        <span tabindex="0" aria-label="合计上游成功率" class="statistics-measure">{{ value }}</span>
+      </UiTooltip>
+      <span v-else class="statistics-measure">{{ value }}</span>
     </template>
     <template #cell-key_name="{ row }">
       <div class="statistics-key">

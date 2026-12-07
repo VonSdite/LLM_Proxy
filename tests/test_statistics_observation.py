@@ -7,10 +7,12 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import requests
 from flask import Flask, Response
 from src.repositories import LogRepository, UserRepository
 from src.repositories.statistics_queries import REQUEST_TPS_REASON_SQL, REQUEST_TPS_SQL
 from src.services.request_observation import RequestObservation
+from src.services.upstream_observation import observe_response
 from src.utils.database import create_connection_factory
 from src.utils.request_metrics import output_tps
 
@@ -248,6 +250,43 @@ class OverviewTests(unittest.TestCase):
         )
         values.update(changes)
         self.repo.insert(**values)
+
+    def test_failed_mapping_keeps_last_attempt_target_in_logs_and_daily_usage(self):
+        for targets in (("public",), ("target/a", "target/b")):
+            with self.subTest(targets=targets):
+                request_model = f"failed-mapping-{len(targets)}"
+                observation = RequestObservation(
+                    self.repo.insert,
+                    started_at=0,
+                    start_time=datetime(2026, 11, 13),
+                    request_model=request_model,
+                    is_model_mapping=True,
+                    ip_address="10.0.0.1",
+                )
+                observation.activate()
+                try:
+                    for target in targets:
+                        with self.assertRaises(requests.Timeout):
+                            observe_response(Mock(side_effect=requests.Timeout("timeout")), target)
+                    observation.finish("error", status_code=502, error_type="upstream_error")
+                finally:
+                    observation.deactivate()
+                rows = self.repo.get_statistics("2026-11-13", "2026-11-13", request_model=request_model)
+                usage = [row for row in rows if row["request_count"]]
+                self.assertEqual(1, len(usage))
+                self.assertEqual(targets[-1], usage[0]["target_model_id"])
+                self.assertIsNone(usage[0]["response_model"])
+                self.assertEqual(1, usage[0]["request_count"])
+                self.assertEqual(1, usage[0]["upstream_exception_count"])
+                self.assertEqual(0, usage[0]["total_tokens"])
+                self.assertEqual("unknown", usage[0]["usage_status"])
+                self.assertEqual(len(targets), sum(row["upstream_exception_count"] for row in rows))
+                self.assertEqual(len(targets), len(rows))
+                overview = self.repo.get_overview(
+                    "2026-11-13", "2026-11-13", request_model=request_model, target_model_id=targets[-1]
+                )
+                self.assertEqual(1, overview["totals"]["request_count"])
+                self.assertEqual(len(targets), overview["totals"]["upstream_exception_count"])
 
     def test_overview_separates_unknown_results_and_weights_cache_and_filters(self):
         self.log(

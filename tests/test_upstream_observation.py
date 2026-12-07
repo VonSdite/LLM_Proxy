@@ -157,7 +157,39 @@ class UpstreamObservationTests(unittest.TestCase):
                     "same-model" if mapped else None,
                     logs[0]["upstream_attempts"][0]["target_model_id"],
                 )
+                self.assertEqual("same-model" if mapped else None, logs[0]["target_model_id"])
                 self.assertNotIn("is_model_mapping", logs[0])
+
+    def test_failed_mapped_stream_preserves_target_and_partial_usage(self):
+        logs = []
+        observation = RequestObservation(
+            lambda **row: logs.append(row),
+            started_at=time.perf_counter(),
+            start_time=datetime.now(),
+            request_model="public",
+            is_model_mapping=True,
+        )
+        observation.activate()
+        try:
+            tracked = observe_response(lambda: response(), "target/model")
+            payload = {
+                "type": "response.failed",
+                "response": {
+                    "model": "actual",
+                    "status": "failed",
+                    "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+                },
+            }
+            tracked.payload(payload)
+            result = Response(f"data: {json.dumps(payload)}\n\n", content_type="text/event-stream")
+            observation.wrap(result, "openai_responses").get_data()
+        finally:
+            observation.deactivate()
+        self.assertEqual(1, len(logs))
+        self.assertEqual("error", logs[0]["outcome"])
+        self.assertEqual("target/model", logs[0]["target_model_id"])
+        self.assertEqual("actual", logs[0]["upstream_attempts"][0]["response_model"])
+        self.assertEqual(12, logs[0]["total_tokens"])
 
     def test_provider_retry_counts_failure_and_success_once(self):
         app, service = pipeline.ProxyServicePipelineTests()._build_service()

@@ -2,12 +2,72 @@ import { createPinia } from 'pinia'
 import { mount, flushPromises } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import StatisticsPage from '@/pages/StatisticsPage.vue'
+import StatisticsTable from '@/features/statistics/StatisticsTable.vue'
 import { statisticsApi, type UsageRow } from '@/api/statistics'
 import { useSession } from '@/stores/session'
-import { UiTabs, UiPagination } from '@/components/ui'
+import { UiTabs, UiPagination, UiTooltip } from '@/components/ui'
 import { totals } from '@/features/statistics/statistics'
 afterEach(() => vi.restoreAllMocks())
 describe('统计页面', () => {
+  it('用量隐藏零请求补充行，保留失败请求、已有用量和完整上游合计', async () => {
+    const base = {
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      total_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_usage_status: 'unknown',
+      cache_hit_rate: null,
+      request_count: 0,
+    } as UsageRow
+    const rows = [
+      { ...base, request_model: 'failed', request_count: 16, response_model: null },
+      {
+        ...base,
+        request_model: 'retry-only',
+        upstream_error_count: 1,
+        upstream_exception_count: 6,
+      },
+      { ...base, request_model: 'used', total_tokens: 12, upstream_success_count: 1 },
+      { ...base, request_model: 'cache-only', cache_creation_input_tokens: 8 },
+    ]
+    const wrapper = mount(StatisticsTable, {
+      props: {
+        rows,
+        view: 'stats',
+        loading: false,
+        sort: { key: 'total_tokens', direction: 'desc' },
+      },
+    })
+    for (const view of [
+      'stats',
+      'model_usage',
+      'response_model_usage',
+      'ip_usage',
+      'user_usage',
+      'api_key_usage',
+    ] as const) {
+      await wrapper.setProps({ view })
+      const table = wrapper.getComponent({ name: 'UiTable' })
+      expect(table.props('rows')).toEqual([rows[0], rows[2], rows[3]])
+      expect(table.props('footer')).toMatchObject({
+        request_count: '16',
+        total_tokens: '12',
+        upstream_success_rate: '50.0%',
+      })
+      expect(
+        wrapper
+          .findAllComponents(UiTooltip)
+          .some(
+            (tip) =>
+              tip.props('text') ===
+              '上游成功 1 · 上游失败 1 · 异常 6 · 中止 0 · 未知 0。包含未单列的上游调用。',
+          ),
+      ).toBe(true)
+    }
+    await wrapper.setProps({ view: 'logs' })
+    expect(wrapper.getComponent({ name: 'UiTable' }).props('rows')).toEqual(rows)
+    wrapper.unmount()
+  })
   it('合计成功率按结果次数加权，取消与未知不进入分母', () => {
     const rows = [
       {

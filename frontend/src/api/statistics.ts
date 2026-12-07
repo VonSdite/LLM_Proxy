@@ -36,6 +36,7 @@ export interface UsageRow {
   total_tokens: number
   usage_status?: 'known' | 'partial' | 'unknown'
   cache_read_input_tokens: number
+  cache_creation_input_tokens?: number
   cache_known_prompt_tokens?: number
   cache_usage_status: 'known' | 'partial' | 'unknown'
   cache_hit_rate: number | null

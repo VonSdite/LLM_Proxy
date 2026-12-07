@@ -725,6 +725,7 @@ class WebController:
                             )
                         ),
                     ]
+                rows = self._usage_export_rows(headers, rows, data)
             content = self._build_xlsx(sheet_name, headers, rows)
             filename = f"{file_prefix}-{datetime.now().strftime('%Y%m%d%H%M%S')}.xlsx"
             self._logger.debug("Statistics exported: tab=%s rows=%s filename=%s", tab, len(rows), filename)
@@ -734,6 +735,52 @@ class WebController:
         except Exception as exc:
             self._logger.error("Error exporting statistics: %s", exc)
             return jsonify({"error": str(exc)}), 500
+
+    @classmethod
+    def _usage_export_rows(
+        cls, headers: list[str], rows: list[list[Any]], data: list[dict[str, Any]]
+    ) -> list[list[Any]]:
+        """用量只展示有请求或 Token 的分组，合计保留全部上游调用。"""
+        fields = {
+            "请求数": "request_count",
+            "输入token": "prompt_tokens",
+            "输入 Token": "prompt_tokens",
+            "输出token": "completion_tokens",
+            "输出 Token": "completion_tokens",
+            "总 Token": "total_tokens",
+            "缓存读取 Token": "cache_read_input_tokens",
+            "缓存写入 Token": "cache_creation_input_tokens",
+            "上游成功": "upstream_success_count",
+            "上游失败": "upstream_error_count",
+            "上游异常": "upstream_exception_count",
+            "中止": "upstream_cancelled_count",
+            "未知调用结果": "upstream_unknown_count",
+        }
+        usage_fields = (
+            "request_count",
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        )
+        visible = [row for row, item in zip(rows, data) if any((item.get(key) or 0) > 0 for key in usage_fields)]
+        if not data:
+            return visible
+        totals = {
+            key: sum(item.get(key) or 0 for item in data) for key in {*fields.values(), "cache_known_prompt_tokens"}
+        }
+        decided = totals["upstream_success_count"] + totals["upstream_error_count"]
+        known_prompt = totals["cache_known_prompt_tokens"]
+        rates = {
+            "上游成功率": cls._format_cache_hit_rate(totals["upstream_success_count"] / decided) if decided else "—",
+            "缓存命中率": cls._format_cache_hit_rate(
+                totals["cache_read_input_tokens"] / known_prompt if known_prompt else None
+            ),
+        }
+        total_row = [totals[fields[header]] if header in fields else rates.get(header) for header in headers]
+        total_row[0] = "合计"
+        return [*visible, total_row]
 
     def export_daily_stats(self) -> ResponseReturnValue:
         try:

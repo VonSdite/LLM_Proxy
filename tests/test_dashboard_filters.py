@@ -205,7 +205,7 @@ class DashboardFilterApiTests(unittest.TestCase):
         self.assertEqual(0.5, rows[0]["upstream_success_rate"])
         wrong_ip = {**query, "ip_address": "10.0.0.2"}
         self.assertEqual([], self.client.get("/api/statistics/api-key-usage-summary", query_string=wrong_ip).get_json())
-        for filters, expected_rows in ((query, 2), (wrong_ip, 1)):
+        for filters, expected_rows in ((query, 3), (wrong_ip, 1)):
             response = self.client.get("/api/statistics/export", query_string={**filters, "tab": "api_key_usage"})
             with ZipFile(BytesIO(response.data)) as archive:
                 sheet = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
@@ -747,7 +747,8 @@ class DashboardFilterApiTests(unittest.TestCase):
             sheet = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
         ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
         rows = sheet.findall("s:sheetData/s:row", ns)
-        self.assertEqual(4, len(rows))
+        self.assertEqual(5, len(rows))
+        self.assertEqual("合计", rows.pop().find("s:c/s:is/s:t", ns).text)
         self.assertEqual(
             [
                 "target/b",
@@ -824,9 +825,10 @@ class DashboardFilterApiTests(unittest.TestCase):
             sheet = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
         ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
         sheet_rows = sheet.findall("s:sheetData/s:row", ns)
-        self.assertEqual(4, len(sheet_rows))
+        self.assertEqual(5, len(sheet_rows))
         self.assertEqual(
-            ["响应模型", "actual", "other", "未知"], [row.find("s:c/s:is/s:t", ns).text for row in sheet_rows]
+            ["响应模型", "actual", "other", "未知", "合计"],
+            [row.find("s:c/s:is/s:t", ns).text for row in sheet_rows],
         )
 
     def test_mapping_filter_applies_to_all_views_and_exports_and_keeps_retries(self) -> None:
@@ -898,6 +900,10 @@ class DashboardFilterApiTests(unittest.TestCase):
                 rows = sheet.findall(".//{*}row")
                 headers = ["".join(cell.itertext()) for cell in rows[0]]
                 token_column = headers.index("总 Token")
+                if tab not in {"models", "logs"}:
+                    total_row = rows.pop()
+                    self.assertEqual("合计", "".join(list(total_row)[0].itertext()))
+                    self.assertEqual(33, float(list(total_row)[token_column].find("{*}v").text))
                 self.assertEqual(33, sum(float(list(row)[token_column].find("{*}v").text) for row in rows[1:]))
                 if tab in {"stats", "model_usage", "logs"}:
                     model_column = headers.index("请求模型")
@@ -1184,6 +1190,70 @@ class DashboardFilterApiTests(unittest.TestCase):
         self.assertIn("mapped-model", sheet_xml)
         self.assertIn("target/provider-model", sheet_xml)
         self.assertNotIn("mapped-model -&gt;", sheet_xml)
+
+    def test_usage_exports_hide_empty_groups_and_keep_all_attempts_in_totals(self) -> None:
+        key_id = self._create_api_key("usage-export", "abcd")
+        for failed in (False, True):
+            self.log_repository.insert(
+                request_model="usage-export",
+                target_model_id="target/final" if not failed else None,
+                response_model="actual" if not failed else None,
+                total_tokens=12 if not failed else 0,
+                prompt_tokens=8 if not failed else 0,
+                completion_tokens=4 if not failed else 0,
+                start_time=datetime(2026, 4, 8),
+                ip_address="10.0.0.1",
+                api_key_id=key_id,
+                outcome="error" if failed else "success",
+                upstream_attempts=(
+                    [{"target_model_id": "target/failed", "outcome": "exception"}]
+                    if failed
+                    else [
+                        {"target_model_id": "target/retry", "outcome": "error"},
+                        {"target_model_id": "target/final", "response_model": "actual", "outcome": "success"},
+                    ]
+                ),
+            )
+        query = {**self.DATE_FILTER, "request_model": "usage-export"}
+        source = self.client.get("/api/statistics", query_string=query).get_json()
+        self.assertEqual(2, sum(row["request_count"] == 0 for row in source))
+        self.assertEqual(1, sum(row["upstream_exception_count"] for row in source))
+        for tab in ("stats", "model_usage", "response_model_usage", "ip_usage", "user_usage", "api_key_usage"):
+            with self.subTest(tab=tab):
+                response = self.client.get("/api/statistics/export", query_string={**query, "tab": tab})
+                self.assertEqual(200, response.status_code)
+                with ZipFile(BytesIO(response.data)) as archive:
+                    sheet = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+                rows = [["".join(cell.itertext()) for cell in row] for row in sheet.findall(".//{*}row")]
+                headers, *items, total = rows
+                self.assertEqual("合计", total[0])
+                self.assertEqual("2", total[headers.index("请求数")])
+                self.assertEqual("12", total[headers.index("总 Token")])
+                self.assertEqual("50.00%", total[headers.index("上游成功率")])
+                self.assertEqual("1", total[headers.index("上游失败")])
+                self.assertEqual("1", total[headers.index("上游异常")])
+                self.assertTrue(all(int(row[headers.index("请求数")]) > 0 for row in items))
+                self.assertEqual(2, sum(int(row[headers.index("请求数")]) for row in items))
+                if tab in {"stats", "model_usage", "response_model_usage"}:
+                    failed = next(row for row in items if row[headers.index("响应模型")] == "未知")
+                    self.assertEqual("1", failed[headers.index("请求数")])
+                    self.assertEqual("0", failed[headers.index("总 Token")])
+
+    def test_usage_export_preserves_tokens_without_request_count(self) -> None:
+        self._log_request("token-only", "actual", 16, "10.0.0.1", datetime(2026, 4, 8))
+        with self.connection_factory() as conn:
+            conn.execute("UPDATE daily_request_stats SET request_count = 0 WHERE request_model = 'token-only'")
+        response = self.client.get(
+            "/api/statistics/export", query_string={**self.DATE_FILTER, "request_model": "token-only", "tab": "stats"}
+        )
+        self.assertEqual(200, response.status_code)
+        with ZipFile(BytesIO(response.data)) as archive:
+            sheet = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+        rows = [["".join(cell.itertext()) for cell in row] for row in sheet.findall(".//{*}row")]
+        self.assertEqual(3, len(rows))
+        self.assertEqual("token-only", rows[1][rows[0].index("请求模型")])
+        self.assertEqual("0", rows[1][rows[0].index("请求数")])
+        self.assertEqual("16", rows[1][rows[0].index("总 Token")])
 
     def test_statistics_export_user_usage_summary_returns_xlsx(self) -> None:
         response = self.client.get(

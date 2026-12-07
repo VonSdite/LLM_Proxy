@@ -368,6 +368,10 @@ function imported(message: string) {
               的记录归入未知。
             </li>
             <li>请求模型、用户、IP 和交叉维度保留日聚合的历史用量；API Key 依据保留的请求明细。</li>
+            <li>
+              有请求次数的分组包含失败请求；请求数与 Token 全为 0
+              的分组不单列，其上游调用仍计入合计。
+            </li>
           </ul>
         </UiHelpPopover>
       </div>

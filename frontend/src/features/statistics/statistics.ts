@@ -58,6 +58,7 @@ export const successHelp = [
   '上游成功率 = 上游成功次数 ÷（上游成功次数 + 上游失败次数）。每次实际调用分别统计；第一次失败、重试成功，计成功 1 次、失败 1 次，成功率 50%。',
   '失败指上游明确返回的 HTTP 错误或响应中的错误事件。连接失败、超时、连接中断归为异常；代理内部错误不计上游失败。异常、中止和未知不进入分母。',
   '请求数仍表示客户端请求次数。成功率按当前筛选及行分组计算，合计按调用次数加权；无成功或失败样本时显示 —。',
+  '请求数与 Token 全为 0 的分组不单独展示；其上游调用仍计入合计，悬停合计成功率可查看完整计数。',
   '未知表示未采集调用明细的请求数，不从最终结果推断重试次数；模型测试记录未采集此明细时同样不参与计算。',
 ]
 export function requestError(row: UsageRow) {
@@ -124,6 +125,29 @@ export const tokenKeys = [
   'total_tokens',
   'cache_read_input_tokens',
 ] as const
+export function visibleStatisticsRows(rows: UsageRow[], view: StatisticsView) {
+  if (view === 'logs' || view === 'models') return rows
+  return rows.filter(
+    (row) =>
+      (row.request_count || 0) > 0 ||
+      tokenKeys.some((key) => row[key] > 0) ||
+      (row.cache_creation_input_tokens || 0) > 0,
+  )
+}
+export function upstreamSummary(rows: UsageRow[]) {
+  const counts = [
+    ['upstream_success_count', '上游成功'],
+    ['upstream_error_count', '上游失败'],
+    ['upstream_exception_count', '异常'],
+    ['upstream_cancelled_count', '中止'],
+    ['upstream_unknown_count', '未知'],
+  ] as const
+  return counts
+    .map(
+      ([key, label]) => `${label} ${number(rows.reduce((sum, row) => sum + (row[key] || 0), 0))}`,
+    )
+    .join(' · ')
+}
 const tokens: TableColumn[] = [
   {
     key: 'prompt_tokens',

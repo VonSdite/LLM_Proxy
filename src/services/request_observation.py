@@ -76,6 +76,9 @@ class RequestObservation:
         if not self.is_model_mapping and item.get("target_model_id") == self.identity.get("request_model"):
             item["target_model_id"] = None
         self.upstream_attempts.append(item)
+        # 失败或中止时也保留最后实际调用的映射目标，不依赖成功完成回调。
+        if self.is_model_mapping and item.get("target_model_id"):
+            self.meta["target_model_id"] = item["target_model_id"]
 
     def complete(self, meta: dict[str, Any]) -> None:
         self.meta.update(meta)
