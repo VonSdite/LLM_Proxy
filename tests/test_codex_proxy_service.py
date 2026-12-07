@@ -89,7 +89,7 @@ class FakeHTTPResponse:
 
     def iter_content(self, chunk_size=None):
         del chunk_size
-        yield from self._chunks
+        yield from self._chunks or ([self.content] if self.content else [])
         if self.stream_error is not None:
             raise self.stream_error
 

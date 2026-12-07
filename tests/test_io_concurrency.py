@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import gevent
+from gevent.event import Event
 from gevent.monkey import get_original
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -18,8 +19,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.config.auth_group_manager import AuthGroupManager, AuthGroupSelectionError
 from src.config.config_manager import ConfigManager
 from src.config.provider_config import AuthGroupSchema
+from src.external import LLMProvider
 from src.repositories import AuthGroupRepository, LogRepository
 from src.services.provider_service import ProviderService
+from src.services.proxy_service import ProxyService
 from src.services.settings_service import SettingsService
 from src.utils.async_logging import AsyncLogHandler, LogQueue, NativeLogListener, RotatingLogHandler
 from src.utils.blocking_io import run_blocking
@@ -195,6 +198,49 @@ class AsyncLoggingTests(unittest.TestCase):
 
 
 class AuthGroupConcurrencyTests(unittest.TestCase):
+    def test_cancelled_upstream_attempt_releases_auth_concurrency(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = AuthGroupRepository(create_connection_factory(root / "requests.db"))
+            context = SimpleNamespace(
+                logger=logging.Logger("test"),
+                root_path=root,
+                config_manager=SimpleNamespace(is_llm_request_debug_enabled=lambda: False),
+            )
+            manager = AuthGroupManager(context, repository)
+            manager.load_auth_groups(
+                (
+                    AuthGroupSchema.from_mapping(
+                        {
+                            "name": "shared",
+                            "entries": [
+                                {"id": "one", "headers": {"Authorization": "Bearer example"}, "max_concurrency": 1}
+                            ],
+                        }
+                    ),
+                )
+            )
+            service = ProxyService(context, manager)
+            provider = LLMProvider(name="mock", api="https://example.com", model_list=["model"], auth_group="shared")
+            entered = Event()
+
+            def wait_for_cancel(*args, **kwargs):
+                entered.set()
+                gevent.sleep(10)
+
+            with patch.object(service, "_open_upstream_response", side_effect=wait_for_cancel):
+                request = gevent.spawn(service.proxy_request, provider, {"model": "mock/model", "messages": []}, {})
+                try:
+                    self.assertTrue(entered.wait(timeout=2))
+                    request.kill(timeout=2)
+                    self.assertTrue(request.ready())
+                    self.assertEqual(0, manager.get_auth_group_runtime("shared")["entries"][0]["inflight"])
+                    selected = manager.acquire("shared")
+                    self.assertIsNotNone(selected)
+                    manager.finish(selected)
+                finally:
+                    request.kill(timeout=2)
+
     def test_request_quota_is_reserved_before_next_selection(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repository = AuthGroupRepository(create_connection_factory(Path(directory) / "requests.db"))

@@ -429,7 +429,7 @@ class CodexCompatibilityTests(unittest.TestCase):
         self.assertIsNotNone(failure)
         self.assertEqual(2, post.call_count)
 
-    def test_compact_returns_entire_canonical_window_and_json_transport(self):
+    def test_compact_returns_entire_canonical_window_and_json_payload(self):
         output = [
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "retained"}]},
             {"type": "compaction", "id": "cmp_1", "encrypted_content": "window"},
@@ -447,7 +447,7 @@ class CodexCompatibilityTests(unittest.TestCase):
             result = self.invoke(body, "openai_responses", route_name="responses_compact", on_complete=completed.append)
         self.assertEqual(payload, result)
         self.assertEqual(CODEX_BACKEND_RESPONSES_URL + "/compact", post.call_args.args[0])
-        self.assertFalse(post.call_args.kwargs["stream"])
+        self.assertTrue(post.call_args.kwargs["stream"])
         self.assertEqual("application/json", post.call_args.kwargs["headers"]["Accept"])
         self.assertNotIn("stream", post.call_args.kwargs["json"])
         self.assertNotIn("max_output_tokens", post.call_args.kwargs["json"])

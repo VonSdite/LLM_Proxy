@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
+from ..utils.blocking_io import blocking_io
 from ..utils.local_time import now_local_datetime
 
 
@@ -56,6 +57,7 @@ class OAuthAuthFileImportResult:
         }
 
 
+@blocking_io
 def move_auth_file_to_deleted(auth_file: Path, deleted_dir: Path) -> Path:
     """把认证文件移动到删除归档目录，并返回新路径。"""
     deleted_dir.mkdir(parents=True, exist_ok=True)
@@ -65,6 +67,7 @@ def move_auth_file_to_deleted(auth_file: Path, deleted_dir: Path) -> Path:
     return target
 
 
+@blocking_io
 def build_auth_files_zip(auth_files: list[Path], provider: str) -> OAuthAuthFileExport:
     """把认证文件打包成 ZIP 字节内容。"""
     timestamp = now_local_datetime().strftime("%Y%m%d%H%M%S")
@@ -82,6 +85,7 @@ def build_auth_files_zip(auth_files: list[Path], provider: str) -> OAuthAuthFile
     )
 
 
+@blocking_io
 def expand_auth_file_import_sources(
     sources: list[tuple[str, bytes]],
 ) -> tuple[list[OAuthAuthFileImportItem], list[dict[str, str]]]:

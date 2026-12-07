@@ -25,6 +25,7 @@ from ..utils.http_headers import merge_http_headers, normalize_http_headers
 from ..utils.local_time import now_local_datetime
 from ..utils.net import build_requests_proxy_settings, build_requests_request_proxies
 from ..utils.request_metrics import output_tps
+from ..utils.upstream_limits import sleep_before_retry
 from .log_service import LogService
 from .upstream_request_builder import build_upstream_request
 
@@ -232,7 +233,11 @@ class ProviderModelTestService:
                         # 仅按上游明确的参数替换建议重试，状态局限于本次模型测试。
                         use_completion_token_limit = True
                         continue
-                    if attempt + 1 < max_retries and self._should_retry_status_code(opened.status_code):
+                    if (
+                        attempt + 1 < max_retries
+                        and self._should_retry_status_code(opened.status_code)
+                        and sleep_before_retry(attempt, getattr(opened.response, "headers", {}))
+                    ):
                         continue
                     return self._build_failure_result(
                         model_name=model_name,
@@ -268,6 +273,7 @@ class ProviderModelTestService:
                 previous_status_code = None
                 last_error_message = str(exc)
                 if attempt + 1 < max_retries:
+                    sleep_before_retry(attempt)
                     continue
             except Exception as exc:
                 self._logger.error(

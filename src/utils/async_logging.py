@@ -29,7 +29,8 @@ class LogQueue:
 
     def __init__(self, max_records: int = 10000, max_bytes: int = 16 * 1024 * 1024):
         self._queue = get_original("queue", "SimpleQueue")()
-        self._lock = get_original("_thread", "allocate_lock")()
+        # GC 清理回调可能在入队期间再次写日志，锁需要支持同一原生线程重入。
+        self._lock = get_original("_thread", "RLock")()
         self._max_records = max_records
         self._max_bytes = max_bytes
         self._records = 0
@@ -39,13 +40,14 @@ class LogQueue:
 
     def put_nowait(self, record: logging.LogRecord) -> None:
         size = getsizeof(record.msg) + getsizeof(record.__dict__)
+        item = (record, size)
         with self._lock:
             if self._closed or self._records >= self._max_records or self._bytes + size > self._max_bytes:
                 self._dropped += 1
                 return
             self._records += 1
             self._bytes += size
-            self._queue.put((record, size))
+            self._queue.put(item)
 
     def get(self, block: bool = True) -> logging.LogRecord | None:
         record, size = self._queue.get(block)
@@ -73,7 +75,9 @@ class AsyncLogHandler(QueueHandler):
     """将格式化后的日志放入原生线程队列。"""
 
     def createLock(self) -> None:
-        self.lock = get_original("_thread", "RLock")()
+        # 独立记录的格式化不需要 handler 锁，队列自身负责线程同步。
+        # 原生 handler 锁会阻止正在被请求协程等待的 I/O 线程输出日志。
+        self.lock = None
 
 
 class NativeLogListener(QueueListener):

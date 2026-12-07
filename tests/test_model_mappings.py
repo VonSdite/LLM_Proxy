@@ -179,6 +179,34 @@ class ModelMappingSchemaTests(unittest.TestCase):
 
 
 class ModelMappingServiceTests(unittest.TestCase):
+    def test_inflight_success_and_fallback_cannot_bypass_429_cooldown(self):
+        payload = self._mapping_payload()
+        payload["targets"] = payload["targets"][:1]
+        self.service.create_mapping(payload)
+        failed = self.service.acquire_target("public_model")
+        succeeded = self.service.acquire_target("public_model")
+        self.service.record_failure(
+            failed,
+            status_code=429,
+            error_type="rate_limit_error",
+            error_message="limited",
+            response_headers={"Retry-After": "120"},
+        )
+        self.service.record_success(succeeded)
+        self.service.record_failure(
+            failed,
+            status_code=429,
+            error_type="rate_limit_error",
+            error_message="limited",
+            response_headers={"Retry-After": "1"},
+        )
+        self.service.record_failure(failed, status_code=500, error_type="upstream_error", error_message="late failure")
+        mapping = self.service.get_mapping("public_model")
+        self.assertEqual("cooldown", mapping["targets"][0]["status"])
+        with self.assertRaises(ValueError) as error:
+            self.service.acquire_target("public_model")
+        self.assertGreaterEqual(error.exception.retry_after, 118)
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         root_path = Path(self.temp_dir.name)

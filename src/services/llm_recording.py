@@ -333,13 +333,15 @@ class LLMRecordingService:
         self._config_manager = config_manager
         self._root_path = Path(root_path)
         self._logger = logger
-        self._lock = get_original("_thread", "allocate_lock")()
+        # 分配采集快照时，GC 清理回调可能重入其他请求的采集收尾。
+        self._lock = get_original("_thread", "RLock")()
         self._queue = get_original("queue", "SimpleQueue")()
         self._active_bytes = 0
         self._queued_records = 0
         self._queued_bytes = 0
         self._closed = False
         self._pool: ThreadPool | None = None
+        self._starting_writer = False
         self._thread = None
         self._writers: dict[Path, _ShardWriter] = {}
         self._instance = f"{os.getpid():x}-{uuid.uuid4().hex[:12]}"
@@ -372,13 +374,17 @@ class LLMRecordingService:
         if not isinstance(request_snapshot, dict):
             request_snapshot = {"snapshot": request_snapshot}
             snapshot.truncated = True
+        dropped = None
         with self._lock:
             if self._closed:
                 return None
             if self._active_bytes + snapshot.used > MAX_ACTIVE_BYTES:
-                self._drop_locked("active_memory_limit")
-                return None
-            self._active_bytes += snapshot.used
+                dropped = self._count_drop_locked()
+            else:
+                self._active_bytes += snapshot.used
+        if dropped is not None:
+            self._log_drop("active_memory_limit", dropped)
+            return None
         return LLMRequestCapture(
             self,
             request_data=request_snapshot,
@@ -390,19 +396,29 @@ class LLMRecordingService:
         )
 
     def _submit(self, job: _CaptureJob) -> None:
+        item = (job, job.size)
+        drop_reason = None
         with self._lock:
             if self._closed:
-                self._drop_locked("service_closed")
-                return
-            if self._queued_records >= MAX_QUEUE_RECORDS or self._queued_bytes + job.size > MAX_QUEUE_BYTES:
-                self._drop_locked("queue_full")
-                return
-            if self._pool is None:
-                self._pool = ThreadPool(1)
-                self._thread = self._pool.spawn(self._run)
-            self._queued_records += 1
-            self._queued_bytes += job.size
-            self._queue.put((job, job.size))
+                drop_reason = "service_closed"
+            elif self._queued_records >= MAX_QUEUE_RECORDS or self._queued_bytes + job.size > MAX_QUEUE_BYTES:
+                drop_reason = "queue_full"
+            if drop_reason is not None:
+                dropped = self._count_drop_locked()
+            else:
+                # 先预留容量并入队，GC 重入提交也必须遵守同一预算。
+                self._queued_records += 1
+                self._queued_bytes += job.size
+                self._queue.put(item)
+                if self._pool is None and not self._starting_writer:
+                    self._starting_writer = True
+                    try:
+                        self._pool = ThreadPool(1)
+                        self._thread = self._pool.spawn(self._run)
+                    finally:
+                        self._starting_writer = False
+        if drop_reason is not None:
+            self._log_drop(drop_reason, dropped)
 
     def _run(self) -> None:
         try:
@@ -429,9 +445,12 @@ class LLMRecordingService:
                 except Exception as exc:
                     self._log_limited("writer_close", logging.WARNING, "LLM record writer close failed: %s", exc)
 
-    def _drop_locked(self, reason: str) -> None:
+    def _count_drop_locked(self) -> int:
+        """持锁时只更新计数；日志调用必须在采集锁外执行。"""
         self._dropped += 1
-        dropped = self._dropped
+        return self._dropped
+
+    def _log_drop(self, reason: str, dropped: int) -> None:
         self._log_limited(
             f"drop:{reason}",
             logging.WARNING,
@@ -442,7 +461,8 @@ class LLMRecordingService:
 
     def _drop(self, reason: str, *, error: Exception | None = None) -> None:
         with self._lock:
-            self._drop_locked(reason)
+            dropped = self._count_drop_locked()
+        self._log_drop(reason, dropped)
         if error is not None:
             self._log_limited(
                 f"error:{reason}",
@@ -454,10 +474,11 @@ class LLMRecordingService:
 
     def _log_limited(self, key: str, level: int, message: str, *args: Any) -> None:
         now = time.monotonic()
-        last = self._last_logs.get(key)
-        if last is not None and now - last < _LOG_INTERVAL_SECONDS:
-            return
-        self._last_logs[key] = now
+        with self._lock:
+            last = self._last_logs.get(key)
+            if last is not None and now - last < _LOG_INTERVAL_SECONDS:
+                return
+            self._last_logs[key] = now
         self._logger.log(level, message, *args)
 
     def close(self) -> None:

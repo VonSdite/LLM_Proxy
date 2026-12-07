@@ -131,6 +131,8 @@ decoder
 
 - 普通 Provider 提交前的 transport 异常会关闭当前上游响应，并在 `max_retries` 定义的最大尝试次数范围内重新执行上游请求
 - 普通 Provider 的最大尝试次数耗尽后返回结构化 `502` 错误响应
+- Provider 与模型测试使用协作退避，基准等待为 0.5、1、2 秒逐次翻倍，加最多 25% 的抖动，单次退避最多 30 秒。单凭据的有效 `Retry-After` 不超过 30 秒时至少等待该时长，超过 30 秒时返回当前错误；Auth Group 先结算条目冷却，再退避选择凭据
+- HTTP transport 先接收响应头；`HTTP >= 400` 正文最多读取 1 MiB、5 秒，Provider 配置更短读取超时时采用较小值。达到边界时关闭上游并生成错误摘要，保留 HTTP 状态与 `Retry-After`；成功响应继续按原协议消费
 - Codex / Claude OAuth 提交前的 transport 异常会记录当前认证文件失败并尝试下一个候选认证文件
 - 提交后的 transport 异常会编码为当前下游协议的流内错误事件，当前请求不执行透明重试
 - 目标协议终止事件已经发出时，后续 HTTP framing 异常保持当前流的逻辑完成状态
@@ -145,7 +147,8 @@ decoder
 - 目标自身的 Provider 最大尝试次数、Auth Group Auth Entry 或 OAuth 认证文件候选先耗尽，映射层才切换到下一个目标
 - `429` 优先采用 `Retry-After` 进入冷却；Codex OAuth 全部账号额度耗尽时使用最早恢复账号的等待时间；`401`、`403`、`408`、`425`、`5xx`、网络异常和流异常采用映射配置的冷却秒数
 - `3xx`、`404`、`405`、`410` 自动禁用目标；其他 `4xx` 只触发当前请求的故障切换并记录错误，不改变目标可用状态
-- 正常候选为空时，人工禁用、自动禁用和冷却不阻止兜底选择；系统始终从当前运行时仍存在的全部目标中选择最高优先级目标
+- 正常候选为空时，兜底选择跳过仍有效的 429 冷却目标；全部运行目标处于 429 冷却时返回 `429` 和最早恢复时间的 `Retry-After`。其余目标的人工禁用、自动禁用和其他故障冷却允许参与最高优先级兜底选择
+- 较晚的成功或可恢复失败保持已经生效的 429 冷却，新的 429 可以延长截止时间
 - 正常故障切换在同一个下游请求内每个目标最多尝试一次；进入兜底态后固定最高优先级目标，该目标失败时结束本次请求；新请求重新选择目标，单目标或全部目标禁用时仍会再次映射到该目标
 - 流提交前失败可以在当前请求内切换目标；流提交后失败不改写当前响应，只更新运行状态供后续选择
 - 客户端取消不改变映射目标状态
@@ -323,7 +326,7 @@ decoder
   - 加载 `auth_groups`
   - 选择 `auth_entry`
   - 支持 `least_inflight` 与 `sticky_failover` 两种 entry 选择策略
-  - 维护进程内 inflight 计数和组级选择游标
+  - 维护进程内 inflight、待派发请求配额预留和组级选择游标；实际派发后转为持久化计数，提前结束或协程取消时释放占用；运行时重载保留在途计数和预留，进程重启清空
   - 该游标在 `least_inflight` 中用于同负载轮转，在 `sticky_failover` 中表示当前粘滞 entry
   - 持久化冷却、禁用与配额运行态
 - `ProxyService`
@@ -637,7 +640,7 @@ OAuth 模型是数据平面的例外路由：
   - `highest_priority` 在每次请求中重新比较正常候选，高优先级目标恢复后立即参与选择
   - `sticky_failover` 在当前目标仍正常可用时保持流量，当前目标不可用时重新按优先级选择
   - 接收 Codex OAuth 额度确认恢复通知，只清理由 `codex_quota_exhausted` 产生的对应文本或图片目标冷却
-  - 正常候选为空时忽略目标的人工禁用、自动禁用和冷却状态，按最高优先级选择运行时目标；兜底目标在当前请求失败后不重复调用
+  - 正常候选为空时，排除有效 429 冷却目标后按最高优先级兜底；其余人工禁用、自动禁用和故障冷却允许参与，兜底目标在当前请求失败后不重复调用
 - `CodexOAuthService`
   - 每次 token / quota / models 请求读取当前 `oauth.proxy_mode`、`oauth.proxy` 与 `oauth.verify_ssl`
   - 维护 OAuth PKCE 临时会话、Codex 账号配额禁用状态、认证文件配额刷新锁与 Codex 配额后台刷新 greenlet；后台任务按每小时周期和已知额度窗口重置时间调度
@@ -842,6 +845,8 @@ Codex / Claude OAuth 流分别以 `response.completed` / `response.done` 和 `me
   - `backupCount = 3`
 - `app.log`、`access.log`、trace 文件和控制台输出共用有界运行日志队列，由专用原生线程消费。
 - 队列上限为 10000 条及约 16 MiB 的消息与记录字典；达到上限时丢弃新运行日志，消费线程记录丢弃数量。数据库请求明细和统计使用独立的事务持久化链路。
+- 运行日志队列使用原生可重入锁保护容量计数，支持同一线程的 GC 清理回调再次入队；消息元组在取得队列锁前构造。
+- 请求侧 `AsyncLogHandler` 格式化独立记录并直接入队，线程同步由 `LogQueue` 承担；文件与控制台 handler 的原生锁由消费线程使用。
 - 日志重载和正常退出会排空已入队记录，再关闭文件句柄。进程被强制终止时，队列中的运行日志可能尚未落盘。
 
 ### 3.7 LLM Data Recording
@@ -854,12 +859,15 @@ flowchart LR
     Upstream[Provider / Codex / Claude 实际上游调用] --> Models[实际请求与响应模型]
     Models --> Snapshot
     Downstream[最终下游字节] --> Capture[请求级有界输出采集]
-    Snapshot --> Queue[256 条及 64 MiB 有界原生队列]
+    Snapshot --> Queue[原生可重入锁保护的有界队列<br/>256 条及 64 MiB]
     Capture --> Queue
     Queue --> Writer[单个专用原生写入线程]
     Writer --> Parse[三种下游协议聚合与完整性标记]
     Parse --> Prompts[prompts 内容哈希与原子落盘]
     Parse --> Records[records UTF-8 LF JSONL 分片]
+    Queue -->|容量不足| Drop[锁内更新丢弃计数]
+    Writer -->|写入失败| Drop
+    Drop --> Warning[释放采集锁后输出应用日志]
 ```
 
 - 输入在 Hook 与协议转换前复制，输出在最终下游编码后采集；采集口径不是上游完整原始报文
@@ -868,6 +876,8 @@ flowchart LR
 - system/developer、Responses instructions 和 Claude system 通过内容 SHA-256 去重，提示词先于引用记录落盘
 - 记录目录只接受绝对路径；默认关闭不创建目录。新请求读取开关和目录，在途请求使用开始时快照
 - 队列、磁盘或权限失败只放弃对应记录并输出有节制英文应用日志，不改变客户端响应
+- 采集状态使用原生可重入锁，支持 GC 清理回调结束其他请求的采集；丢弃计数与日志限频状态在锁内更新，应用日志调用在锁外执行
+- 首次启动写入线程前先预留队列容量；启动状态保护同线程重入提交，所有记录共用一个消费者
 - 正常退出先停止接收请求，再排空记录队列、fsync 并关闭分片，随后关闭应用日志线程；强制终止可能丢失未落盘记录
 
 数据字段、协议表示、内部边界和使用方式见 [LLM 数据记录](llm-recording.md)。
@@ -1089,7 +1099,9 @@ Claude OAuth management API
 - Codex / Claude 候选列表仍会按请求重建；人工禁用的认证文件不会进入候选列表；其余文件默认按认证文件修改时间倒序排列，最近一次真实请求成功的认证文件如果未被过滤，会被提升为第一候选
 - Codex 候选认证文件进入新的粘滞使用段时会在真实模型请求前查询一次 `wham/usage`；同一粘滞使用段不按请求重复查询，服务重启后的第一次使用会重新查询
 - 禁用状态作用于后续候选列表构建；已经选中或已经发往上游的请求继续完成
-- 同一个认证文件的配额刷新使用进程内非阻塞锁；重复刷新请求会直接返回跳过结果，不重复访问 Codex 上游
+- 同一个认证文件的配额刷新使用单账号锁；手动及后台重复刷新非阻塞返回跳过结果，请求首次准备可以协作等待。账号准备使用单账号准备锁，等待配额锁和网络期间保持共享状态锁释放；其他账号可以独立准备
+- Codex 额度耗尽和人工重置维护进程内版本号，配额查询记录开始版本，旧查询结果不能覆盖查询期间产生的新冷却；数据面成功保留仍有效的冷却。恢复回调在配额锁释放后执行
+- Codex / Claude token 交换、刷新、配额与重置卡请求使用 30 秒总截止时间，包含代理风险确认与重试
 - Codex 认证文件的 `reset-quota` 会清除本地配额快照、配额错误和持久化额度禁用；该操作不重置 OpenAI / ChatGPT 上游真实额度，也不清除认证失败状态
 - 如果认证文件 access token 已过期且缺少 refresh token，请求候选筛选不会直接跳过；系统会先用当前 access token 尝试请求一次，再按上游返回的认证、配额或其他错误决定后续状态
 - Codex 配额后台刷新任务随应用启动，第一轮在启动后 1 小时触发；每轮刷新所有未标记为认证失败、类型合法且包含 access token 的 Codex 认证文件，每个文件之间间隔 10 秒
@@ -1268,8 +1280,11 @@ HTTP 请求协程和 Hub 在服务线程中运行。上游 HTTP、客户端连�
 - Auth Group 的选择、派发记账、完成状态和管理操作使用实例级协作锁；模型映射的复合选择与更新使用独立的实例锁。
 - 用户 IP 缓存的首次查询和填充共用缓存锁，用户变更后的失效操作与正在执行的填充互斥。
 - YAML 加载、原子写入和 `fsync` 在原生线程执行；Provider、Auth Group 和系统设置共用配置实例的写锁，覆盖读取快照、修改、保存和运行时重载，配置快照在调用线程更新。
-- 运行日志使用独立的 `ThreadPool(1)` 消费原生队列，文件输出和控制台等待占用该专用线程。
+- `oauth_file_io` 将 Codex / Claude 状态文件、模型目录的完整读改写提交到原生线程；服务实例的文件锁在调用协程侧串行准入，等待者不占用原生工作线程。JSON 写入采用同目录临时文件与原子替换，保留已有文件权限；认证文件读取、目录扫描、元数据与归档访问同样通过原生线程执行。
+- Hook 路径与签名检查、源码读取通过原生线程执行；Hook 缓存加载与清理使用实例协作锁。模块执行和 Hook 回调在请求协程中执行。
+- 运行日志使用独立的 `ThreadPool(1)` 消费原生队列，文件输出和控制台等待占用该专用线程。队列容量状态使用原生可重入锁。
 - LLM 数据记录使用另一组独立的 `ThreadPool(1)`、有界原生队列和目录写入状态；请求侧只执行有界快照与入队，协议聚合、哈希、JSON 序列化、提示词原子替换、JSONL 写入和分片 fsync 均在该专用线程执行。
+- LLM 采集状态的原生可重入锁仅协调共享状态；丢弃或写入失败日志在释放采集锁后输出，日志 handler 锁与采集锁之间没有采集侧持锁调用日志的依赖。
 - LLM 记录目录校验通过 `run_blocking()` 在通用原生 I/O 线程执行，配置写锁覆盖校验与配置提交。
 - 模板首次加载、静态文件访问和自定义 Hook 的文件或第三方库调用仍由对应组件执行；Hook 实现负责使用协作 I/O 或显式的阻塞任务边界。
 
@@ -1277,9 +1292,11 @@ HTTP 请求协程和 Hub 在服务线程中运行。上游 HTTP、客户端连�
 flowchart LR
     Client[Client / Agent / Console] --> Hub[gevent HTTP greenlets and Hub]
     Hub -->|cooperative socket I/O| Upstream[Provider upstream]
-    Hub -->|submit repository or config task| Workers[Native I/O thread pool]
+    Hub -->|submit repository, config, OAuth or Hook file task| Workers[Native I/O thread pool]
     Workers --> DB[(SQLite WAL)]
     Workers --> YAML[Config YAML / fsync]
+    Workers --> OAuthFiles[OAuth JSON snapshots / atomic replacement / archives]
+    Workers --> HookFiles[Hook signatures / source reads]
     Workers -->|result / exception| Hub
     Hub -->|nonblocking enqueue| Queue[Bounded runtime log queue]
     Queue --> Logger[Dedicated native log worker]
@@ -1682,6 +1699,8 @@ sequenceDiagram
     CodexOAuth->>CodexOAuth: 过滤人工禁用/认证失败/额度禁用文件，并优先最近成功认证文件
     Note over CodexOAuth: 过期 token 刷新取得单账号锁后重读凭据，复用已更新的有效 token
     Controller->>CodexProxy: proxy_request()
+    CodexProxy->>CodexOAuth: prepare_auth_candidate_for_use()
+    Note over CodexOAuth: 单账号准备锁覆盖一次准备；等待额度锁与网络时释放共享状态锁
     CodexProxy->>CodexProxy: 转换协议、规范化 schema 与标识、解码 Codex 思考载体
     CodexProxy->>ReasoningCache: 按调用方、账号和模型匹配完整历史前缀
     ReasoningCache-->>CodexProxy: 补齐缺失的推理项
@@ -1904,7 +1923,8 @@ sequenceDiagram
     end
     Note over Mapping,SQLite: highest_priority re-ranks normal candidates on every request
     Note over Mapping,SQLite: sticky_failover keeps the current normal candidate
-    Note over Mapping,SQLite: if no normal candidate remains, choose the highest-priority runtime target and stop fallback retry after one failure
+    Note over Mapping,SQLite: fallback excludes active 429 cooldowns; all targets cooling returns 429 and Retry-After
+    Note over Mapping,SQLite: otherwise choose the highest-priority runtime target and stop fallback retry after one failure
 ```
 
 ## 7. Runtime Boundaries

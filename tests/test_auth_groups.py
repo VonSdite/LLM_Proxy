@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.application.app_context import AppContext
 from src.config import build_auth_group_schemas, build_provider_schemas
-from src.config.auth_group_manager import AuthGroupManager
+from src.config.auth_group_manager import AuthGroupManager, AuthGroupSelectionError
 from src.config.config_manager import ConfigManager
 from src.config.provider_config import (
     AuthEntrySchema,
@@ -356,6 +356,71 @@ class AuthGroupManagerTests(unittest.TestCase):
         next_selection = self.manager.acquire("pool-a")
         assert next_selection is not None
         self.assertEqual("key-b", next_selection.entry_id)
+
+    def test_inflight_success_and_shorter_429_preserve_active_cooldown(self) -> None:
+        self.manager.load_auth_groups(
+            (
+                AuthGroupSchema.from_mapping(
+                    {"name": "shared", "entries": [{"id": "one", "headers": {"Authorization": "Bearer example"}}]}
+                ),
+            )
+        )
+        selections = [self.manager.acquire("shared") for _ in range(3)]
+        for selection in selections:
+            self.manager.mark_request_dispatched(selection)
+        self.manager.finish(selections[0], status_code=429, response_headers={"Retry-After": "120"})
+        deadline = self.manager.get_auth_group_runtime("shared")["entries"][0]["cooldown_until"]
+        self.manager.finish(selections[1], status_code=200, usage={"total_tokens": 12})
+        self.manager.finish(selections[2], status_code=429, response_headers={"Retry-After": "5"})
+        entry = self.manager.get_auth_group_runtime("shared")["entries"][0]
+        self.assertEqual("cooldown", entry["status"])
+        self.assertEqual(deadline, entry["cooldown_until"])
+        self.assertEqual(12, entry["minute_total_tokens"])
+        with self.assertRaises(AuthGroupSelectionError) as error:
+            self.manager.acquire("shared")
+        self.assertEqual(429, error.exception.status_code)
+        self.assertGreaterEqual(error.exception.retry_after, 118)
+
+    def test_pending_dispatch_reserves_quota_and_abort_releases_it(self):
+        self.manager.load_auth_groups(
+            (
+                AuthGroupSchema.from_mapping(
+                    {
+                        "name": "shared",
+                        "entries": [
+                            {"id": "one", "headers": {"Authorization": "Bearer example"}, "request_quota_per_minute": 1}
+                        ],
+                    }
+                ),
+            )
+        )
+        selection = self.manager.acquire("shared")
+        with self.assertRaises(AuthGroupSelectionError):
+            self.manager.acquire("shared")
+        self.manager.finish(selection)
+        replacement = self.manager.acquire("shared")
+        self.manager.mark_request_dispatched(replacement)
+        self.manager.finish(replacement, status_code=200)
+        with self.assertRaises(AuthGroupSelectionError):
+            self.manager.acquire("shared")
+        self.assertEqual(1, self.manager.get_auth_group_runtime("shared")["entries"][0]["minute_request_count"])
+
+    def test_reload_preserves_pending_quota_reservations(self):
+        group = AuthGroupSchema.from_mapping(
+            {
+                "name": "shared",
+                "entries": [
+                    {"id": "one", "headers": {"Authorization": "Bearer example"}, "request_quota_per_minute": 1}
+                ],
+            }
+        )
+        self.manager.load_auth_groups((group,))
+        selected = self.manager.acquire("shared")
+        self.manager.load_auth_groups((group,))
+        with self.assertRaises(AuthGroupSelectionError):
+            self.manager.acquire("shared")
+        self.manager.finish(selected)
+        self.assertIsNotNone(self.manager.acquire("shared"))
 
     def test_clear_entry_cooldown_restores_entry_to_available(self) -> None:
         selection = self.manager.acquire("pool-a")

@@ -79,7 +79,7 @@ class FakeHTTPResponse:
 
     def iter_content(self, chunk_size=None):
         del chunk_size
-        yield from self._chunks
+        yield from self._chunks or ([self.content] if self.content else [])
         if self.stream_error is not None:
             raise self.stream_error
 
@@ -116,7 +116,6 @@ def write_auth_file(root: Path, name: str, token: str, *, mtime: int) -> None:
 
 
 class ClaudeProxyServiceTests(unittest.TestCase):
-
     @staticmethod
     def _find_placeholder(value: Any) -> str | None:
         if isinstance(value, str) and PLACEHOLDER_PREFIX in value:
@@ -184,7 +183,7 @@ class ClaudeProxyServiceTests(unittest.TestCase):
         self.assertIsNone(failure)
         self.assertEqual(200, status_code)
         self.assertEqual(CLAUDE_MESSAGES_URL, captured["url"])
-        self.assertFalse(captured["stream"])
+        self.assertTrue(captured["stream"])
         self.assertEqual(1200, captured["timeout"])
         self.assertFalse(captured["kwargs"]["verify"])
         self.assertEqual("Bearer access-first", captured["headers"]["Authorization"])

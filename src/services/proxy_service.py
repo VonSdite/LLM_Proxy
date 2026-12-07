@@ -11,6 +11,7 @@ from typing import Any
 
 import requests
 from flask import Response
+from gevent import sleep
 
 from ..application.app_context import AppContext
 from ..config.auth_group_manager import (
@@ -34,6 +35,7 @@ from ..utils.proxy_warning import (
     PROXY_WARNING_STATUS_CODE,
     ProxyWarningRequired,
 )
+from ..utils.upstream_limits import retry_delay_seconds, sleep_before_retry
 from .outbound_privacy import OutboundPrivacyContext, OutboundPrivacyService
 from .proxy_response_builder import ProxyResponseBuilder
 from .proxy_trace_logger import ProxyTraceLogger
@@ -315,7 +317,12 @@ class ProxyService:
                     )
                 )
 
+                retry_delay = None
                 if self._transport.should_retry_status_code(opened.status_code) and attempt < max_retries - 1:
+                    retry_delay = retry_delay_seconds(
+                        attempt, None if selected_auth is not None else getattr(opened.response, "headers", {})
+                    )
+                if retry_delay is not None:
                     previous_status_code = opened.status_code
                     previous_error_type = None
                     raw_response_headers = dict(getattr(opened.response, "headers", {}) or {})
@@ -343,6 +350,7 @@ class ProxyService:
                         opened.status_code,
                         opened.is_stream,
                     )
+                    sleep(retry_delay)
                     continue
 
                 if 300 <= opened.status_code < 400:
@@ -473,6 +481,7 @@ class ProxyService:
                     status_code=exc.status_code,
                     error_type=exc.error_type,
                     error_code=exc.error_code,
+                    response_headers={"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None,
                 )
                 self._logger.warning(
                     "Auth group unavailable: provider=%s auth_group=%s status=%s error=%s",
@@ -507,6 +516,7 @@ class ProxyService:
                     response_headers=raw_response_headers,
                 )
                 if attempt < max_retries - 1:
+                    sleep_before_retry(attempt)
                     continue
             except requests.exceptions.RequestException as exc:
                 previous_status_code = None
@@ -524,6 +534,7 @@ class ProxyService:
                     error_message=str(exc),
                 )
                 if attempt < max_retries - 1:
+                    sleep_before_retry(attempt)
                     continue
             except ProxyWarningRequired as exc:
                 last_error = ProxyErrorInfo(
@@ -560,6 +571,7 @@ class ProxyService:
                     error_message=str(exc),
                 )
                 if attempt < max_retries - 1:
+                    sleep_before_retry(attempt)
                     continue
             except UnsupportedToolResultContent as exc:
                 finalize_attempt()
@@ -570,7 +582,7 @@ class ProxyService:
                     error_code="unsupported_tool_result_content",
                 )
                 return None, failure.status_code, failure
-            except Exception:
+            except BaseException:
                 finalize_attempt()
                 raise
 

@@ -32,6 +32,7 @@ from ..utils.proxy_warning import (
     ProxyWarningRequired,
     request_with_proxy_warning_retry,
 )
+from ..utils.upstream_limits import buffer_error_response
 from .anthropic_billing import resign_anthropic_messages_body_cch
 from .claude_oauth_service import ClaudeAuthCandidate, ClaudeOAuthService
 from .outbound_privacy import OutboundPrivacyContext, OutboundPrivacyService
@@ -256,7 +257,7 @@ class ClaudeProxyService:
                         CLAUDE_MESSAGES_URL,
                         headers=upstream_headers,
                         json=upstream_body,
-                        stream=requested_stream,
+                        stream=True,
                         timeout=1200,
                         allow_redirects=False,
                         **request_options,
@@ -310,6 +311,7 @@ class ClaudeProxyService:
             )
 
         if upstream_response.status_code >= 400:
+            upstream_response = buffer_error_response(upstream_response)
             body = self._read_response_body(upstream_response)
             error_message, error_type = self._extract_response_error_info(
                 body,

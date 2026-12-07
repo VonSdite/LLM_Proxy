@@ -24,6 +24,7 @@ from ..utils.net import (
     build_requests_request_proxies,
 )
 from ..utils.proxy_warning import request_with_proxy_warning_retry
+from ..utils.upstream_limits import buffer_error_response
 from .contracts import Executor, OpenedUpstreamResponse
 
 
@@ -55,7 +56,9 @@ class HttpExecutor:
         )
         apply_requests_proxy_settings(http_session, proxy_settings)
         request_options = {
-            "proxies": request_proxies if request_proxies is not None else build_requests_request_proxies(proxy_settings),
+            "proxies": request_proxies
+            if request_proxies is not None
+            else build_requests_request_proxies(proxy_settings),
             "verify": verify_ssl,
         }
         upstream_response = request_with_proxy_warning_retry(
@@ -63,7 +66,7 @@ class HttpExecutor:
                 provider.api,
                 headers=headers,
                 json=body,
-                stream=requested_stream,
+                stream=True,
                 timeout=timeout_seconds,
                 allow_redirects=False,
                 **request_options,
@@ -74,9 +77,10 @@ class HttpExecutor:
             log_context=f"provider={provider.name}",
         )
 
+        upstream_response = buffer_error_response(upstream_response, timeout_seconds=timeout_seconds)
         status_code = upstream_response.status_code
         content_type = (upstream_response.headers.get("Content-Type") or "").lower()
-        if not requested_stream:
+        if not requested_stream or status_code >= 400:
             return OpenedUpstreamResponse(
                 response=upstream_response,
                 status_code=status_code,

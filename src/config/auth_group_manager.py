@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -46,12 +47,14 @@ class AuthGroupSelectionError(Exception):
         status_code: int = 503,
         error_type: str = "auth_group_unavailable",
         error_code: str = "auth_group_unavailable",
+        retry_after: int | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.error_type = error_type
         self.error_code = error_code
+        self.retry_after = retry_after
 
 
 class AuthGroupManager:
@@ -63,12 +66,14 @@ class AuthGroupManager:
         self._state_lock = RLock()
         self._groups_by_name: dict[str, AuthGroupSchema] = {}
         self._inflight_counts: dict[tuple[str, str], int] = {}
+        self._pending_dispatch: dict[int, SelectedAuthEntry] = {}
+        self._pending_counts: dict[tuple[str, str], int] = {}
         self._rotation_cursor_by_group: dict[str, int] = {}
 
     @synchronized("_state_lock")
     def load_auth_groups(self, auth_groups: Sequence[AuthGroupSchema]) -> None:
         self._groups_by_name = {group.name: group for group in auth_groups}
-        self._inflight_counts.clear()
+        # 在途请求继续使用已选凭据；重载期间保留并发占用与待派发配额。
         self._rotation_cursor_by_group.clear()
         # TODO: Remove this migration cleanup in a future release after all
         # deployments have aged out the hidden __legacy_provider__ auth groups.
@@ -107,6 +112,19 @@ class AuthGroupManager:
             candidates.append((index, entry))
 
         if not candidates:
+            cooldowns = [
+                parse_local_datetime((runtime_states.get(entry.id) or {}).get("cooldown_until"))
+                for entry in group.entries
+                if entry.enabled and not (runtime_states.get(entry.id) or {}).get("disabled")
+            ]
+            if cooldowns and all(until is not None and until > now for until in cooldowns):
+                raise AuthGroupSelectionError(
+                    f"Auth group is cooling down: {group.name}",
+                    status_code=429,
+                    error_type="rate_limit_error",
+                    error_code="auth_group_rate_limited",
+                    retry_after=max(1, math.ceil((min(cooldowns) - now).total_seconds())),
+                )
             raise AuthGroupSelectionError(
                 f"No available auth entries for auth_group: {group.name}",
                 error_code="auth_entry_unavailable",
@@ -117,11 +135,14 @@ class AuthGroupManager:
         self._inflight_counts[key] = self._inflight_counts.get(key, 0) + 1
         self._store_selection_cursor(group, selected_index)
 
-        return SelectedAuthEntry(
+        selection = SelectedAuthEntry(
             auth_group_name=group.name,
             entry_id=selected_entry.id,
             headers=selected_entry.headers,
         )
+        self._pending_dispatch[id(selection)] = selection
+        self._pending_counts[key] = self._pending_counts.get(key, 0) + 1
+        return selection
 
     @synchronized("_state_lock")
     def mark_request_dispatched(self, selection: SelectedAuthEntry | None) -> None:
@@ -132,6 +153,18 @@ class AuthGroupManager:
             selection.entry_id,
             now_local_datetime(),
         )
+        self._release_dispatch_reservation(selection)
+
+    def _release_dispatch_reservation(self, selection: SelectedAuthEntry) -> None:
+        """调用方持状态锁；派发成功或提前结束时释放待派发配额。"""
+        if self._pending_dispatch.pop(id(selection), None) is None:
+            return
+        key = (selection.auth_group_name, selection.entry_id)
+        remaining = self._pending_counts.get(key, 0) - 1
+        if remaining > 0:
+            self._pending_counts[key] = remaining
+        else:
+            self._pending_counts.pop(key, None)
 
     @synchronized("_state_lock")
     def finish(
@@ -147,6 +180,7 @@ class AuthGroupManager:
         if selection is None:
             return
 
+        self._release_dispatch_reservation(selection)
         key = (selection.auth_group_name, selection.entry_id)
         current_inflight = self._inflight_counts.get(key, 0)
         if current_inflight <= 1:
@@ -170,12 +204,13 @@ class AuthGroupManager:
         last_error_message: str | None = runtime_state.get("last_error_message")
 
         if status_code is not None and 200 <= int(status_code) < 400:
-            disabled = False
-            disabled_reason = None
-            cooldown_until = None
-            last_status_code = None
-            last_error_type = None
-            last_error_message = None
+            cooldown_end = parse_local_datetime(cooldown_until)
+            if not disabled and (cooldown_end is None or cooldown_end <= now_local_datetime()):
+                disabled_reason = None
+                cooldown_until = None
+                last_status_code = None
+                last_error_type = None
+                last_error_message = None
             if usage:
                 prompt_tokens = int(usage.get("prompt_tokens") or 0)
                 completion_tokens = int(usage.get("completion_tokens") or 0)
@@ -192,8 +227,11 @@ class AuthGroupManager:
         elif status_code == 429:
             disabled = False
             disabled_reason = None
+            next_cooldown = now_local_datetime() + timedelta(
+                seconds=self._resolve_cooldown_seconds(group, entry, response_headers)
+            )
             cooldown_until = format_local_datetime(
-                now_local_datetime() + timedelta(seconds=self._resolve_cooldown_seconds(group, entry, response_headers))
+                max(parse_local_datetime(cooldown_until) or next_cooldown, next_cooldown)
             )
             last_status_code = int(status_code)
             last_error_type = None
@@ -336,7 +374,9 @@ class AuthGroupManager:
         cooldown_until = parse_local_datetime(cooldown_until_text)
         is_cooling_down = cooldown_until is not None and cooldown_until > now
         is_disabled = (not entry.enabled) or bool(runtime_state.get("disabled"))
-        is_request_quota_exceeded = self._is_request_quota_exceeded(entry, usage)
+        is_request_quota_exceeded = self._is_request_quota_exceeded(
+            entry, usage, self._pending_counts.get((group.name, entry.id), 0)
+        )
         is_saturated = entry.max_concurrency is not None and inflight >= entry.max_concurrency
 
         if is_disabled:
@@ -413,14 +453,14 @@ class AuthGroupManager:
         inflight = self._inflight_counts.get((group.name, entry.id), 0)
         if entry.max_concurrency is not None and inflight >= entry.max_concurrency:
             return False
-        if self._is_request_quota_exceeded(entry, usage):
+        if self._is_request_quota_exceeded(entry, usage, self._pending_counts.get((group.name, entry.id), 0)):
             return False
         return True
 
     @staticmethod
-    def _is_request_quota_exceeded(entry: AuthEntrySchema, usage: Mapping[str, Any]) -> bool:
-        minute_requests = int(usage.get("minute_request_count") or 0)
-        day_requests = int(usage.get("day_request_count") or 0)
+    def _is_request_quota_exceeded(entry: AuthEntrySchema, usage: Mapping[str, Any], pending: int = 0) -> bool:
+        minute_requests = int(usage.get("minute_request_count") or 0) + pending
+        day_requests = int(usage.get("day_request_count") or 0) + pending
         if entry.request_quota_per_minute is not None and minute_requests >= entry.request_quota_per_minute:
             return True
         if entry.request_quota_per_day is not None and day_requests >= entry.request_quota_per_day:

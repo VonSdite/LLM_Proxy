@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
+from gevent import Timeout
+from gevent.lock import RLock
 
 from ..application.app_context import AppContext
 from ..config.openai_model_catalog import (
@@ -28,6 +30,7 @@ from ..config.openai_model_catalog import (
     DEFAULT_CODEX_IMAGE_MODEL_IDS,
     DEFAULT_CODEX_MODEL_IDS,
 )
+from ..utils.blocking_io import blocking_io, run_blocking
 from ..utils.local_time import format_local_datetime
 from ..utils.net import (
     PROXY_MODE_CUSTOM,
@@ -43,6 +46,7 @@ from .oauth_auth_file_archive import (
     expand_auth_file_import_sources,
     move_auth_file_to_deleted,
 )
+from .oauth_file_io import oauth_file_operation, write_json_file
 
 if TYPE_CHECKING:
     from ..repositories import LogRepository
@@ -117,8 +121,10 @@ class CodexOAuthService:
         self._image_models_file = self._auth_dir / "image_models.json"
         self._image_settings_file = self._auth_dir / "image_settings.json"
         self._state_file = self._auth_dir / ".state" / "auth_files.json"
+        self._file_lock = RLock()
         self._sessions: dict[str, _CodexOAuthSession] = {}
         self._quota_cooldowns: dict[str, float] = {}
+        self._quota_versions: dict[str, int] = {}
         self._quota_refresh_locks: dict[str, threading.Lock] = {}
         self._quota_refresh_lock_guard = threading.RLock()
         self._token_refresh_locks: dict[str, threading.Lock] = {}
@@ -127,7 +133,8 @@ class CodexOAuthService:
         self._quota_recovered_callback: Callable[[str], Any] | None = None
         self._log_repository = log_repository
         self._active_auth_file_name: str | None = None
-        self._candidate_prepare_lock = threading.RLock()
+        self._candidate_state_lock = threading.RLock()
+        self._candidate_prepare_locks: dict[str, threading.Lock] = {}
         self._usage_refresh_next_at: dict[str, float] = {}
 
     def set_quota_recovered_callback(self, callback: Callable[[str], Any] | None) -> None:
@@ -353,17 +360,7 @@ class CodexOAuthService:
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a boolean")
         auth_file = self._resolve_auth_file(name)
-        state = self._load_auth_file_state()
-        files = state.setdefault("files", {})
-        if not isinstance(files, dict):
-            files = {}
-            state["files"] = files
-        current = files.get(auth_file.name)
-        if not isinstance(current, dict):
-            current = {}
-        current["disabled"] = not enabled
-        files[auth_file.name] = current
-        self._write_auth_file_state(state)
+        self._set_auth_file_enabled_state(auth_file.name, enabled)
         self._logger.info(
             "Codex OAuth auth file enabled state updated: file=%s enabled=%s",
             auth_file.name,
@@ -374,8 +371,18 @@ class CodexOAuthService:
             "name": auth_file.name,
             "enabled": enabled,
             "disabled": not enabled,
-            "auth_file": self._build_auth_file_entry(auth_file, state),
+            "auth_file": self._build_auth_file_entry(auth_file),
         }
+
+    @oauth_file_operation
+    def _set_auth_file_enabled_state(self, name: str, enabled: bool) -> None:
+        """完整写回启用状态，管理操作保留文件写入失败异常。"""
+        state = self._load_auth_file_state()
+        current = state["files"].get(name)
+        current = dict(current) if isinstance(current, dict) else {}
+        current["disabled"] = not enabled
+        state["files"][name] = current
+        self._write_auth_file_state(state)
 
     def delete_auth_file(self, name: str) -> dict[str, Any]:
         """把指定 Codex OAuth 认证文件移动到删除归档目录。"""
@@ -413,7 +420,6 @@ class CodexOAuthService:
                 import_name = self._normalize_import_auth_file_name(item.name)
                 payload = self._read_import_auth_payload(item.content)
                 self._validate_import_auth_payload(payload)
-                self._auth_dir.mkdir(parents=True, exist_ok=True)
                 auth_file = self._auth_dir / import_name
                 self._write_json_file(auth_file, payload)
                 self._quota_cooldowns.pop(import_name, None)
@@ -452,6 +458,7 @@ class CodexOAuthService:
             "reference_urls": list(CODEX_MODEL_REFERENCE_URLS),
         }
 
+    @oauth_file_operation
     def add_model(self, model_id: str) -> dict[str, Any]:
         """添加一个本地 Codex 模型 ID。"""
         normalized_model_id = self._normalize_model_id(model_id)
@@ -462,6 +469,7 @@ class CodexOAuthService:
         self._write_model_ids(model_ids)
         return self.list_models()
 
+    @oauth_file_operation
     def delete_model(self, model_id: str) -> dict[str, Any]:
         """删除一个本地 Codex 模型 ID。"""
         normalized_model_id = self._normalize_model_id(model_id)
@@ -471,6 +479,7 @@ class CodexOAuthService:
         self._write_model_ids(model_ids)
         return self.list_models()
 
+    @oauth_file_operation
     def restore_builtin_models(self) -> dict[str, Any]:
         """把内置 Codex 模型 ID 重新加入本地目录。"""
         model_ids = self._merge_model_ids(self._load_model_ids(), DEFAULT_CODEX_MODEL_IDS)
@@ -491,6 +500,7 @@ class CodexOAuthService:
             "reference_urls": list(CODEX_MODEL_REFERENCE_URLS),
         }
 
+    @oauth_file_operation
     def add_image_model(self, model_id: str) -> dict[str, Any]:
         """添加一个本地 Codex 图片模型 ID。"""
         normalized_model_id = self._normalize_model_id(model_id)
@@ -502,6 +512,7 @@ class CodexOAuthService:
             self.set_default_image_model(normalized_model_id)
         return self.list_image_models()
 
+    @oauth_file_operation
     def delete_image_model(self, model_id: str) -> dict[str, Any]:
         """删除一个本地 Codex 图片模型 ID。"""
         normalized_model_id = self._normalize_model_id(model_id)
@@ -514,6 +525,7 @@ class CodexOAuthService:
         self._ensure_default_image_model(model_ids)
         return self.list_image_models()
 
+    @oauth_file_operation
     def restore_builtin_image_models(self) -> dict[str, Any]:
         """把内置 Codex 图片模型 ID 重新加入本地目录。"""
         model_ids = self._merge_model_ids(self._load_image_model_ids(), DEFAULT_CODEX_IMAGE_MODEL_IDS)
@@ -521,6 +533,7 @@ class CodexOAuthService:
         self._ensure_default_image_model(model_ids)
         return self.list_image_models()
 
+    @oauth_file_operation
     def set_default_image_model(self, model_id: str) -> dict[str, Any]:
         """设置 Codex 图片生成默认模型。"""
         normalized_model_id = self._normalize_model_id(model_id)
@@ -603,10 +616,20 @@ class CodexOAuthService:
         """认证文件进入当前粘滞使用段时刷新一次配额并建立统计基线。"""
         if self._log_repository is None:
             return candidate
-        with self._candidate_prepare_lock:
+        with self._candidate_state_lock:
             if self._active_auth_file_name == candidate.name:
                 return None if self._is_quota_cooling_down(candidate.name) else candidate
-            self._usage_refresh_next_at.pop(candidate.name, None)
+            prepare_lock = self._candidate_prepare_locks.get(candidate.name)
+            if prepare_lock is None:
+                prepare_lock = threading.Lock()
+                self._candidate_prepare_locks[candidate.name] = prepare_lock
+
+        # 单账号等待不持有共享状态锁；配额刷新可以独立标记额度耗尽。
+        with prepare_lock:
+            with self._candidate_state_lock:
+                if self._active_auth_file_name == candidate.name:
+                    return None if self._is_quota_cooling_down(candidate.name) else candidate
+                self._usage_refresh_next_at.pop(candidate.name, None)
 
             quota: dict[str, Any] | None = None
             accounting_start_at = datetime.now(timezone.utc) - timedelta(seconds=1)
@@ -629,12 +652,13 @@ class CodexOAuthService:
                     quota,
                     accounting_start_at=accounting_start_at,
                 )
-            if self._is_quota_cooling_down(candidate.name) or (
-                quota is not None and self._has_exhausted_codex_quota(quota)
-            ):
-                return None
-            self._active_auth_file_name = candidate.name
-            return candidate
+            with self._candidate_state_lock:
+                if self._is_quota_cooling_down(candidate.name) or (
+                    quota is not None and self._has_exhausted_codex_quota(quota)
+                ):
+                    return None
+                self._active_auth_file_name = candidate.name
+                return candidate
 
     def mark_auth_file_quota_exhausted(
         self,
@@ -646,13 +670,16 @@ class CodexOAuthService:
         normalized_name = Path(str(name or "").strip()).name
         if not normalized_name:
             return
-        with self._candidate_prepare_lock:
+        with self._candidate_state_lock:
             if self._active_auth_file_name == normalized_name:
                 self._active_auth_file_name = None
             self._usage_refresh_next_at.pop(normalized_name, None)
-        cooldown_seconds = retry_after_seconds if retry_after_seconds is not None else 60.0
-        cooldown_until = time.time() + max(float(cooldown_seconds), 1.0)
-        self._quota_cooldowns[normalized_name] = cooldown_until
+            cooldown_seconds = retry_after_seconds if retry_after_seconds is not None else 60.0
+            cooldown_until = max(
+                self._quota_cooldowns.get(normalized_name, 0.0), time.time() + max(float(cooldown_seconds), 1.0)
+            )
+            self._quota_cooldowns[normalized_name] = cooldown_until
+            self._quota_versions[normalized_name] = self._quota_versions.get(normalized_name, 0) + 1
         self._update_auth_file_state(
             normalized_name,
             {"quota_cooldown_until": self._format_timestamp(cooldown_until)},
@@ -671,13 +698,26 @@ class CodexOAuthService:
     def reset_auth_file_quota_state(self, name: str) -> dict[str, Any]:
         """清除认证文件的本地配额快照和额度冷却状态。"""
         auth_file = self._resolve_auth_file(name)
-        self._quota_cooldowns.pop(auth_file.name, None)
+        state = self._reset_auth_file_quota_snapshot(auth_file.name)
+        with self._candidate_state_lock:
+            self._quota_cooldowns.pop(auth_file.name, None)
+            self._quota_versions[auth_file.name] = self._quota_versions.get(auth_file.name, 0) + 1
+        return {
+            "status": "ok",
+            "name": auth_file.name,
+            "reset_at": self._now_iso(),
+            "auth_file": self._build_auth_file_entry(auth_file, state),
+        }
+
+    @oauth_file_operation
+    def _reset_auth_file_quota_snapshot(self, name: str) -> dict[str, Any]:
+        """在一个文件事务中清除指定账号的配额快照。"""
         state = self._load_auth_file_state()
         files = state.setdefault("files", {})
         if not isinstance(files, dict):
             files = {}
             state["files"] = files
-        file_state = files.get(auth_file.name)
+        file_state = files.get(name)
         if not isinstance(file_state, dict):
             file_state = {}
         for field in ("quota", "quota_error", "quota_refreshed_at", "quota_cooldown_until"):
@@ -694,26 +734,20 @@ class CodexOAuthService:
                 }
             )
         if file_state:
-            files[auth_file.name] = file_state
+            files[name] = file_state
         else:
-            files.pop(auth_file.name, None)
+            files.pop(name, None)
         try:
             self._write_auth_file_state(state)
         except Exception as exc:
-            self._logger.warning("Codex quota state reset write failed: file=%s error=%s", auth_file.name, exc)
-        return {
-            "status": "ok",
-            "name": auth_file.name,
-            "reset_at": self._now_iso(),
-            "auth_file": self._build_auth_file_entry(auth_file, state),
-        }
+            self._logger.warning("Codex quota state reset write failed: file=%s error=%s", name, exc)
+        return state
 
     def record_auth_file_success(self, name: str) -> None:
         """记录认证文件最近一次 Codex 模型代理成功，并按需更新过期配额快照。"""
         normalized_name = self._normalize_auth_file_name(name)
         if not normalized_name:
             return
-        self._quota_cooldowns.pop(normalized_name, None)
         self._update_auth_file_state(
             normalized_name,
             {
@@ -723,7 +757,6 @@ class CodexOAuthService:
                 "usage_error_type": "",
                 "usage_retry_after_seconds": None,
                 "usage_status_updated_at": self._now_iso(),
-                "quota_cooldown_until": None,
             },
         )
         self._remember_last_success_auth_file(normalized_name)
@@ -734,7 +767,7 @@ class CodexOAuthService:
         """活跃认证文件产生成功请求后，限频刷新配额用量终点。"""
         if self._log_repository is None:
             return
-        with self._candidate_prepare_lock:
+        with self._candidate_state_lock:
             if self._active_auth_file_name != name:
                 return
             now = time.monotonic()
@@ -750,7 +783,7 @@ class CodexOAuthService:
                 name,
             )
         except Exception as exc:
-            with self._candidate_prepare_lock:
+            with self._candidate_state_lock:
                 self._usage_refresh_next_at.pop(name, None)
             self._logger.warning("Codex active auth usage refresh not scheduled: file=%s error=%s", name, exc)
 
@@ -970,6 +1003,7 @@ class CodexOAuthService:
         if not quota_lock.acquire(blocking=wait_for_refresh):
             return self._build_skipped_quota_refresh_result(auth_file.name)
         try:
+            quota_version = self._quota_versions.get(auth_file.name, 0)
             payload = self._read_auth_file(auth_file)
             response = self._request_auth_file_quota(payload)
             if response.status_code >= 400:
@@ -1002,16 +1036,18 @@ class CodexOAuthService:
                 "raw": usage_payload,
             }
             self._store_auth_file_quota(auth_file.name, result)
-            quota_recovered = self._sync_quota_cooldown_from_quota(auth_file.name, result)
+            quota_recovered = self._sync_quota_cooldown_from_quota(
+                auth_file.name, result, expected_version=quota_version
+            )
             self._clear_auth_file_auth_failure(auth_file.name)
-            if quota_recovered:
-                self._notify_quota_recovered(auth_file.name, result)
-            return self._attach_auth_file_usage(result, auth_file.name)
         except Exception as exc:
             self._store_auth_file_quota_error(auth_file.name, str(exc))
             raise
         finally:
             quota_lock.release()
+        if quota_recovered:
+            self._notify_quota_recovered(auth_file.name, result)
+        return self._attach_auth_file_usage(result, auth_file.name)
 
     def _refresh_auth_file_quota_snapshot_if_due(self, name: str) -> None:
         """在本地配额窗口已到重置时间时，最佳努力刷新前端展示快照。"""
@@ -1179,6 +1215,7 @@ class CodexOAuthService:
             headers["Chatgpt-Account-Id"] = account_id
         return headers
 
+    @oauth_file_operation
     def _iter_auth_file_paths(self) -> list[Path]:
         if not self._auth_dir.exists():
             return []
@@ -1186,6 +1223,7 @@ class CodexOAuthService:
         paths = [path for path in self._auth_dir.glob("*.json") if path.name not in reserved_names and path.is_file()]
         return sorted(paths, key=lambda item: item.stat().st_mtime, reverse=True)
 
+    @oauth_file_operation
     def _load_model_ids(self) -> list[str]:
         if not self._models_file.exists():
             return list(DEFAULT_CODEX_MODEL_IDS)
@@ -1197,8 +1235,8 @@ class CodexOAuthService:
             return list(DEFAULT_CODEX_MODEL_IDS)
         return self._normalize_model_ids(payload)
 
+    @oauth_file_operation
     def _write_model_ids(self, model_ids: list[str]) -> None:
-        self._auth_dir.mkdir(parents=True, exist_ok=True)
         self._write_json_file(self._models_file, self._normalize_model_ids(model_ids))
 
     @staticmethod
@@ -1215,6 +1253,7 @@ class CodexOAuthService:
             entries.append(entry)
         return entries
 
+    @oauth_file_operation
     def _load_image_model_ids(self) -> list[str]:
         if not self._image_models_file.exists():
             return list(DEFAULT_CODEX_IMAGE_MODEL_IDS)
@@ -1226,10 +1265,11 @@ class CodexOAuthService:
             return list(DEFAULT_CODEX_IMAGE_MODEL_IDS)
         return self._normalize_model_ids(payload)
 
+    @oauth_file_operation
     def _write_image_model_ids(self, model_ids: list[str]) -> None:
-        self._auth_dir.mkdir(parents=True, exist_ok=True)
         self._write_json_file(self._image_models_file, self._normalize_model_ids(model_ids))
 
+    @oauth_file_operation
     def _load_image_settings(self) -> dict[str, Any]:
         if not self._image_settings_file.exists():
             return {}
@@ -1240,10 +1280,11 @@ class CodexOAuthService:
             return {}
         return payload
 
+    @oauth_file_operation
     def _write_image_settings(self, payload: dict[str, Any]) -> None:
-        self._auth_dir.mkdir(parents=True, exist_ok=True)
         self._write_json_file(self._image_settings_file, dict(payload))
 
+    @oauth_file_operation
     def _ensure_default_image_model(self, model_ids: list[str]) -> None:
         settings = self._load_image_settings()
         configured_default = str(settings.get("default_model") or settings.get("default_image_model") or "").strip()
@@ -1275,6 +1316,7 @@ class CodexOAuthService:
             self._image_settings_file.name,
         }
 
+    @oauth_file_operation
     def _load_auth_file_state(self) -> dict[str, Any]:
         if not self._state_file.exists():
             return {"files": {}}
@@ -1288,12 +1330,13 @@ class CodexOAuthService:
             payload["files"] = {}
         return payload
 
+    @oauth_file_operation
     def _write_auth_file_state(self, payload: dict[str, Any]) -> None:
-        self._state_file.parent.mkdir(parents=True, exist_ok=True)
         next_payload = dict(payload)
         next_payload["updated_at"] = self._now_iso()
         self._write_json_file(self._state_file, next_payload)
 
+    @oauth_file_operation
     def _update_auth_file_state(self, name: str, patch: dict[str, Any]) -> None:
         state = self._load_auth_file_state()
         files = state.setdefault("files", {})
@@ -1310,6 +1353,7 @@ class CodexOAuthService:
         except Exception as exc:
             self._logger.warning("Codex auth file state write failed: file=%s error=%s", name, exc)
 
+    @oauth_file_operation
     def _remember_last_success_auth_file(self, name: str) -> None:
         """记录最近一次真实请求成功的认证文件，用于后续候选优先级。"""
         state = self._load_auth_file_state()
@@ -1319,6 +1363,7 @@ class CodexOAuthService:
         except Exception as exc:
             self._logger.warning("Codex last success auth file write failed: file=%s error=%s", name, exc)
 
+    @oauth_file_operation
     def _clear_last_success_auth_file(self, name: str) -> None:
         """删除认证文件时清理最近成功指针。"""
         state = self._load_auth_file_state()
@@ -1360,6 +1405,7 @@ class CodexOAuthService:
         )
         self._update_auth_file_usage_tracking(name, quota)
 
+    @oauth_file_operation
     def _ensure_auth_file_usage_tracking(
         self,
         name: str,
@@ -1402,6 +1448,7 @@ class CodexOAuthService:
         except Exception as exc:
             self._logger.warning("Codex auth usage baseline write failed: file=%s error=%s", name, exc)
 
+    @oauth_file_operation
     def _update_auth_file_usage_tracking(self, name: str, quota: dict[str, Any]) -> None:
         """使用最新额度快照更新统计窗口，并识别提前或按期重置。"""
         window = self._find_codex_usage_window(quota)
@@ -1632,6 +1679,7 @@ class CodexOAuthService:
             },
         )
 
+    @oauth_file_operation
     def _remove_auth_file_reset_card_from_snapshot(self, name: str, credit_id: str) -> list[dict[str, Any]]:
         """从本地重置卡快照中移除已经不可用的卡片。"""
         state = self._load_auth_file_state()
@@ -1743,6 +1791,7 @@ class CodexOAuthService:
             return ""
         return str(file_state.get("quota_refreshed_at") or "")
 
+    @oauth_file_operation
     def _delete_auth_file_state_entry(self, name: str) -> None:
         state = self._load_auth_file_state()
         files = state.get("files")
@@ -1754,6 +1803,7 @@ class CodexOAuthService:
         except Exception as exc:
             self._logger.warning("Codex auth file state delete failed: file=%s error=%s", name, exc)
 
+    @oauth_file_operation
     def _reset_auth_file_runtime_state(self, name: str) -> None:
         """清理认证运行状态，同时保留人工禁用设置和用量窗口。"""
         state = self._load_auth_file_state()
@@ -1778,10 +1828,14 @@ class CodexOAuthService:
         except Exception as exc:
             self._logger.warning("Codex auth file runtime state reset failed: file=%s error=%s", name, exc)
 
-    def _sync_quota_cooldown_from_quota(self, name: str, quota: dict[str, Any]) -> bool:
+    def _sync_quota_cooldown_from_quota(
+        self, name: str, quota: dict[str, Any], *, expected_version: int | None = None
+    ) -> bool:
         """根据最新配额刷新结果同步持久化额度禁用状态。"""
         normalized_name = self._normalize_auth_file_name(name)
         if not normalized_name:
+            return False
+        if expected_version is not None and self._quota_versions.get(normalized_name, 0) != expected_version:
             return False
         quota_available = self._has_available_codex_quota(quota)
         if not quota_available:
@@ -1791,14 +1845,18 @@ class CodexOAuthService:
                 if self._is_quota_cooling_down(normalized_name):
                     return False
             if self._has_exhausted_codex_quota(quota):
+                if expected_version is not None and self._quota_versions.get(normalized_name, 0) != expected_version:
+                    return False
                 self.mark_auth_file_quota_exhausted(
                     normalized_name,
                     retry_after_seconds=retry_after_seconds,
                 )
             return False
         self._quota_cooldowns.pop(normalized_name, None)
+        version = self._quota_versions.get(normalized_name, 0) + 1
+        self._quota_versions[normalized_name] = version
         self._update_auth_file_state(normalized_name, {"quota_cooldown_until": None})
-        return True
+        return self._quota_versions.get(normalized_name) == version
 
     def _notify_quota_recovered(self, name: str, quota: dict[str, Any]) -> None:
         """通知已启用账号的全部 Codex 额度窗口确认恢复。"""
@@ -1809,6 +1867,8 @@ class CodexOAuthService:
         state_files = state.get("files")
         file_state = state_files.get(name) if isinstance(state_files, dict) else None
         if isinstance(file_state, dict) and not self._is_auth_file_enabled(file_state):
+            return
+        if self._is_quota_cooling_down(name):
             return
         try:
             callback(self._normalize_codex_plan_type(quota.get("plan_type")))
@@ -1845,6 +1905,8 @@ class CodexOAuthService:
                 cooldown_timestamp = max(cooldown_timestamp, now + 60.0)
 
         if cooldown_timestamp <= now:
+            if self._quota_cooldowns.get(name, 0.0) > now:
+                return
             self._quota_cooldowns.pop(name, None)
             if file_state.get("quota_cooldown_until") not in (None, ""):
                 self._update_auth_file_state(name, {"quota_cooldown_until": None})
@@ -1852,6 +1914,7 @@ class CodexOAuthService:
         current_cooldown = self._quota_cooldowns.get(name, 0.0)
         self._quota_cooldowns[name] = max(current_cooldown, cooldown_timestamp)
 
+    @oauth_file_operation
     def _clear_auth_file_auth_failure(self, name: str) -> None:
         state = self._load_auth_file_state()
         files = state.get("files")
@@ -2220,8 +2283,8 @@ class CodexOAuthService:
         self._clear_auth_file_auth_failure(auth_file.name)
         return next_payload
 
+    @oauth_file_operation
     def _write_auth_file(self, payload: dict[str, Any], state: str) -> Path:
-        self._auth_dir.mkdir(parents=True, exist_ok=True)
         file_name = self._build_credential_file_name(payload, state)
         auth_file = self._auth_dir / file_name
         self._write_json_file(auth_file, payload)
@@ -2229,9 +2292,7 @@ class CodexOAuthService:
 
     @staticmethod
     def _write_json_file(path: Path, payload: Any) -> None:
-        with path.open("w", encoding="utf-8", newline="\n") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
+        write_json_file(path, payload)
 
     def _request_with_proxy_warning_retry(
         self,
@@ -2266,13 +2327,14 @@ class CodexOAuthService:
             raise ValueError(f"Unsupported OAuth request method: {method}")
 
         try:
-            return request_with_proxy_warning_retry(
-                send_request,
-                request_options=request_options,
-                confirm_session=session,
-                logger=self._logger,
-                log_context=f"oauth_url={url}",
-            )
+            with Timeout(30, requests.exceptions.Timeout("OAuth request deadline exceeded")):
+                return request_with_proxy_warning_retry(
+                    send_request,
+                    request_options=request_options,
+                    confirm_session=session,
+                    logger=self._logger,
+                    log_context=f"oauth_url={url}",
+                )
         except ProxyWarningRequired as exc:
             raise ValueError(str(exc)) from exc
         finally:
@@ -2337,6 +2399,7 @@ class CodexOAuthService:
         if enabled:
             self._sync_quota_cooldown_from_state(path.name, file_state)
         availability = self._build_auth_file_availability(path.name, payload, file_state, quota)
+        file_stat = run_blocking(path.stat)
         entry = {
             "name": path.name,
             "path": str(path),
@@ -2365,8 +2428,8 @@ class CodexOAuthService:
             "reset_cards_refreshed_at": str(file_state.get("reset_cards_refreshed_at") or ""),
             "expired": payload.get("expired") or "",
             "last_refresh": payload.get("last_refresh") or "",
-            "size": path.stat().st_size,
-            "modified": int(path.stat().st_mtime),
+            "size": file_stat.st_size,
+            "modified": int(file_stat.st_mtime),
         }
         return self._attach_auth_file_usage(entry, path.name, auth_file_state)
 
@@ -2450,6 +2513,7 @@ class CodexOAuthService:
         }
 
     @staticmethod
+    @blocking_io
     def _read_auth_file(path: Path) -> dict[str, Any]:
         with path.open("r", encoding="utf-8") as handle:
             payload = json.load(handle)
@@ -2457,6 +2521,7 @@ class CodexOAuthService:
             raise ValueError("Auth file must contain a JSON object")
         return payload
 
+    @oauth_file_operation
     def _resolve_auth_file(self, name: str) -> Path:
         cleaned_name = Path(str(name or "").strip()).name
         if not cleaned_name or cleaned_name != str(name or "").strip():

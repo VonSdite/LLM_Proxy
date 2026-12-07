@@ -74,6 +74,8 @@ auth_groups:
         max_concurrency: 2
 
 providers:
+  # timeout_seconds 控制连接与读取等待；错误响应体另有 5 秒和 1 MiB 的边界。
+  # max_retries 包含首次尝试；重试使用协作退避，单凭据 Retry-After 超过 30 秒时返回客户端。
   - name: openai-chat
     # enabled: true  # optional, defaults to true; disabled providers are hidden from /v1/models
     api: https://api.openai.com/v1/chat/completions

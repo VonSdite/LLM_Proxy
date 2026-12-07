@@ -17,8 +17,11 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 import requests
+from gevent import Timeout
+from gevent.lock import RLock
 
 from ..application.app_context import AppContext
+from ..utils.blocking_io import blocking_io, run_blocking
 from ..utils.net import (
     apply_requests_proxy_settings,
     build_requests_proxy_settings,
@@ -32,6 +35,7 @@ from .oauth_auth_file_archive import (
     expand_auth_file_import_sources,
     move_auth_file_to_deleted,
 )
+from .oauth_file_io import oauth_file_operation, write_json_file
 
 CLAUDE_AUTH_URL = "https://claude.ai/oauth/authorize"
 CLAUDE_TOKEN_URL = "https://api.anthropic.com/v1/oauth/token"
@@ -81,6 +85,7 @@ class ClaudeOAuthService:
         self._deleted_dir = self._auth_dir / "deleted"
         self._models_file = self._auth_dir / "models.json"
         self._state_file = self._auth_dir / ".state" / "auth_files.json"
+        self._file_lock = RLock()
         self._sessions: dict[str, _ClaudeOAuthSession] = {}
 
     def start_login(self) -> dict[str, Any]:
@@ -196,17 +201,7 @@ class ClaudeOAuthService:
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a boolean")
         auth_file = self._resolve_auth_file(name)
-        state = self._load_auth_file_state()
-        files = state.setdefault("files", {})
-        if not isinstance(files, dict):
-            files = {}
-            state["files"] = files
-        current = files.get(auth_file.name)
-        if not isinstance(current, dict):
-            current = {}
-        current["disabled"] = not enabled
-        files[auth_file.name] = current
-        self._write_auth_file_state(state)
+        self._set_auth_file_enabled_state(auth_file.name, enabled)
         self._logger.info(
             "Claude OAuth auth file enabled state updated: file=%s enabled=%s",
             auth_file.name,
@@ -217,8 +212,18 @@ class ClaudeOAuthService:
             "name": auth_file.name,
             "enabled": enabled,
             "disabled": not enabled,
-            "auth_file": self._build_auth_file_entry(auth_file, state),
+            "auth_file": self._build_auth_file_entry(auth_file),
         }
+
+    @oauth_file_operation
+    def _set_auth_file_enabled_state(self, name: str, enabled: bool) -> None:
+        """完整写回启用状态，管理操作保留文件写入失败异常。"""
+        state = self._load_auth_file_state()
+        current = state["files"].get(name)
+        current = dict(current) if isinstance(current, dict) else {}
+        current["disabled"] = not enabled
+        state["files"][name] = current
+        self._write_auth_file_state(state)
 
     def delete_auth_file(self, name: str) -> dict[str, Any]:
         """把指定 Claude OAuth 认证文件移动到删除归档目录。"""
@@ -255,7 +260,6 @@ class ClaudeOAuthService:
                 import_name = self._normalize_import_auth_file_name(item.name)
                 payload = self._read_import_auth_payload(item.content)
                 self._validate_import_auth_payload(payload)
-                self._auth_dir.mkdir(parents=True, exist_ok=True)
                 auth_file = self._auth_dir / import_name
                 self._write_json_file(auth_file, payload)
                 self._reset_auth_file_runtime_state(import_name)
@@ -290,6 +294,7 @@ class ClaudeOAuthService:
             "total": len(models),
         }
 
+    @oauth_file_operation
     def add_model(self, model_id: str) -> dict[str, Any]:
         """添加一个本地 Claude 模型 ID。"""
         normalized_model_id = self._normalize_model_id(model_id)
@@ -300,6 +305,7 @@ class ClaudeOAuthService:
         self._write_model_ids(model_ids)
         return self.list_models()
 
+    @oauth_file_operation
     def delete_model(self, model_id: str) -> dict[str, Any]:
         """删除一个本地 Claude 模型 ID。"""
         normalized_model_id = self._normalize_model_id(model_id)
@@ -430,13 +436,14 @@ class ClaudeOAuthService:
             raise ValueError(f"Unsupported OAuth request method: {method}")
 
         try:
-            return request_with_proxy_warning_retry(
-                send_request,
-                request_options=request_options,
-                confirm_session=session,
-                logger=self._logger,
-                log_context=f"oauth_url={url}",
-            )
+            with Timeout(30, requests.exceptions.Timeout("OAuth request deadline exceeded")):
+                return request_with_proxy_warning_retry(
+                    send_request,
+                    request_options=request_options,
+                    confirm_session=session,
+                    logger=self._logger,
+                    log_context=f"oauth_url={url}",
+                )
         except ProxyWarningRequired as exc:
             raise ValueError(str(exc)) from exc
         finally:
@@ -556,17 +563,15 @@ class ClaudeOAuthService:
             payload=payload,
         )
 
+    @oauth_file_operation
     def _write_auth_file(self, payload: dict[str, Any]) -> Path:
-        self._auth_dir.mkdir(parents=True, exist_ok=True)
         auth_file = self._auth_dir / self._build_credential_file_name(payload)
         self._write_json_file(auth_file, payload)
         return auth_file
 
     @staticmethod
     def _write_json_file(path: Path, payload: Any) -> None:
-        with path.open("w", encoding="utf-8", newline="\n") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
+        write_json_file(path, payload)
 
     def _build_auth_file_entry(
         self,
@@ -582,6 +587,7 @@ class ClaudeOAuthService:
             file_state = state_files[path.name]
         enabled = self._is_auth_file_enabled(file_state)
         availability = self._build_auth_file_availability(payload, file_state)
+        file_stat = run_blocking(path.stat)
         return {
             "name": path.name,
             "path": str(path),
@@ -605,8 +611,8 @@ class ClaudeOAuthService:
             "usage_status_updated_at": str(file_state.get("usage_status_updated_at") or ""),
             "expired": payload.get("expired") or "",
             "last_refresh": payload.get("last_refresh") or "",
-            "size": path.stat().st_size,
-            "modified": int(path.stat().st_mtime),
+            "size": file_stat.st_size,
+            "modified": int(file_stat.st_mtime),
         }
 
     def _build_auth_file_availability(
@@ -662,6 +668,7 @@ class ClaudeOAuthService:
             "message": message,
         }
 
+    @oauth_file_operation
     def _iter_auth_file_paths(self) -> list[Path]:
         if not self._auth_dir.exists():
             return []
@@ -670,6 +677,7 @@ class ClaudeOAuthService:
         ]
         return sorted(paths, key=lambda item: item.stat().st_mtime, reverse=True)
 
+    @oauth_file_operation
     def _load_model_ids(self) -> list[str]:
         if not self._models_file.exists():
             return list(DEFAULT_CLAUDE_MODEL_IDS)
@@ -681,14 +689,15 @@ class ClaudeOAuthService:
             return list(DEFAULT_CLAUDE_MODEL_IDS)
         return self._normalize_model_ids(payload)
 
+    @oauth_file_operation
     def _write_model_ids(self, model_ids: list[str]) -> None:
-        self._auth_dir.mkdir(parents=True, exist_ok=True)
         self._write_json_file(self._models_file, self._normalize_model_ids(model_ids))
 
     @staticmethod
     def _build_model_entries(model_ids: list[str]) -> list[dict[str, Any]]:
         return [{"id": model_id} for model_id in model_ids]
 
+    @oauth_file_operation
     def _load_auth_file_state(self) -> dict[str, Any]:
         if not self._state_file.exists():
             return {"files": {}}
@@ -702,12 +711,13 @@ class ClaudeOAuthService:
             payload["files"] = {}
         return payload
 
+    @oauth_file_operation
     def _write_auth_file_state(self, payload: dict[str, Any]) -> None:
-        self._state_file.parent.mkdir(parents=True, exist_ok=True)
         next_payload = dict(payload)
         next_payload["updated_at"] = self._now_iso()
         self._write_json_file(self._state_file, next_payload)
 
+    @oauth_file_operation
     def _update_auth_file_state(self, name: str, patch: dict[str, Any]) -> None:
         state = self._load_auth_file_state()
         files = state.setdefault("files", {})
@@ -724,6 +734,7 @@ class ClaudeOAuthService:
         except Exception as exc:
             self._logger.warning("Claude auth file state write failed: file=%s error=%s", name, exc)
 
+    @oauth_file_operation
     def _remember_last_success_auth_file(self, name: str) -> None:
         """记录最近一次真实请求成功的认证文件，用于后续候选优先级。"""
         state = self._load_auth_file_state()
@@ -733,6 +744,7 @@ class ClaudeOAuthService:
         except Exception as exc:
             self._logger.warning("Claude last success auth file write failed: file=%s error=%s", name, exc)
 
+    @oauth_file_operation
     def _clear_last_success_auth_file(self, name: str) -> None:
         """删除认证文件时清理最近成功指针。"""
         state = self._load_auth_file_state()
@@ -762,6 +774,7 @@ class ClaudeOAuthService:
             return candidates
         return sorted(candidates, key=lambda candidate: 0 if candidate.name == last_success_name else 1)
 
+    @oauth_file_operation
     def _delete_auth_file_state_entry(self, name: str) -> None:
         state = self._load_auth_file_state()
         files = state.get("files")
@@ -773,6 +786,7 @@ class ClaudeOAuthService:
         except Exception as exc:
             self._logger.warning("Claude auth file state delete failed: file=%s error=%s", name, exc)
 
+    @oauth_file_operation
     def _reset_auth_file_runtime_state(self, name: str) -> None:
         """清理认证运行状态，同时保留人工禁用设置。"""
         state = self._load_auth_file_state()
@@ -791,6 +805,7 @@ class ClaudeOAuthService:
         except Exception as exc:
             self._logger.warning("Claude auth file runtime state reset failed: file=%s error=%s", name, exc)
 
+    @oauth_file_operation
     def _clear_auth_file_auth_failure(self, name: str) -> None:
         state = self._load_auth_file_state()
         files = state.get("files")
@@ -883,6 +898,7 @@ class ClaudeOAuthService:
         return normalized_name if normalized_name == str(name or "").strip() else ""
 
     @staticmethod
+    @blocking_io
     def _read_auth_file(path: Path) -> dict[str, Any]:
         with path.open("r", encoding="utf-8") as handle:
             payload = json.load(handle)
@@ -890,6 +906,7 @@ class ClaudeOAuthService:
             raise ValueError("Auth file must contain a JSON object")
         return payload
 
+    @oauth_file_operation
     def _resolve_auth_file(self, name: str) -> Path:
         cleaned_name = Path(str(name or "").strip()).name
         if not cleaned_name or cleaned_name != str(name or "").strip():

@@ -1441,6 +1441,15 @@ class CodexOAuthServiceTests(unittest.TestCase):
         self.assertNotIn("codex-demo.json", service._quota_cooldowns)
         self.assertEqual(["plus"], recovered_plan_types)
 
+    def test_quota_recovery_callback_skips_a_newer_cooldown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = self._build_service(Path(directory))
+            recovered = []
+            service.set_quota_recovered_callback(recovered.append)
+            service.mark_auth_file_quota_exhausted("example.json", retry_after_seconds=120)
+            service._notify_quota_recovered("example.json", {"plan_type": "plus"})
+            self.assertEqual([], recovered)
+
     def test_manual_quota_refresh_does_not_notify_recovery_while_weekly_window_is_exhausted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)

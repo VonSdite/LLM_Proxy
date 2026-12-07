@@ -418,6 +418,7 @@ class ProxyController:
         provider_name: str | None = None,
         request_model: str | None = None,
         target_format: str | None = None,
+        response_headers: dict[str, Any] | None = None,
     ) -> tuple[Response, int]:
         payload = self._build_error_payload(
             message,
@@ -427,10 +428,14 @@ class ProxyController:
             details=details,
             error_format=error_format,
         )
+        response = jsonify(payload)
+        for name, value in (response_headers or {}).items():
+            if str(name).lower() == "retry-after":
+                response.headers["Retry-After"] = str(value)
         self._log_downstream_response_trace_safe(
             trace_id=trace_id,
             status_code=status_code,
-            headers={"Content-Type": "application/json; charset=utf-8"},
+            headers=dict(response.headers),
             payload=payload,
             route_name=route_name,
             client_ip=client_ip,
@@ -440,7 +445,7 @@ class ProxyController:
             error_type=error_type,
         )
         return (
-            jsonify(payload),
+            response,
             status_code,
         )
 
@@ -784,6 +789,7 @@ class ProxyController:
                     error_type=failure_info.error_type,
                     code=failure_info.error_code,
                     details=failure_info.details,
+                    response_headers=failure_info.response_headers,
                     error_format="openai_chat",
                     trace_id=trace_id,
                     route_name=route_name,
@@ -1114,6 +1120,7 @@ class ProxyController:
                     error_type=failure_info.error_type,
                     code=failure_info.error_code,
                     details=failure_info.details,
+                    response_headers=failure_info.response_headers,
                     error_format=resolved_error_format,
                     trace_id=trace_id,
                     route_name=route_name,
@@ -1372,11 +1379,15 @@ class ProxyController:
             except ValueError as exc:
                 if last_failure is not None:
                     return None, last_failure.status_code, last_failure
+                retry_after = getattr(exc, "retry_after", None)
                 failure = ProxyErrorInfo(
                     message=str(exc),
-                    status_code=503,
-                    error_type="upstream_error",
-                    error_code="model_mapping_targets_unavailable",
+                    status_code=429 if retry_after is not None else 503,
+                    error_type="rate_limit_error" if retry_after is not None else "upstream_error",
+                    error_code="model_mapping_rate_limited"
+                    if retry_after is not None
+                    else "model_mapping_targets_unavailable",
+                    response_headers={"Retry-After": str(retry_after)} if retry_after is not None else None,
                 )
                 return None, failure.status_code, failure
 
@@ -1495,11 +1506,15 @@ class ProxyController:
             except ValueError as exc:
                 if last_failure is not None:
                     return None, last_failure.status_code, last_failure
+                retry_after = getattr(exc, "retry_after", None)
                 failure = ProxyErrorInfo(
                     message=str(exc),
-                    status_code=503,
-                    error_type="upstream_error",
-                    error_code="model_mapping_targets_unavailable",
+                    status_code=429 if retry_after is not None else 503,
+                    error_type="rate_limit_error" if retry_after is not None else "upstream_error",
+                    error_code="model_mapping_rate_limited"
+                    if retry_after is not None
+                    else "model_mapping_targets_unavailable",
+                    response_headers={"Retry-After": str(retry_after)} if retry_after is not None else None,
                 )
                 return None, failure.status_code, failure
 

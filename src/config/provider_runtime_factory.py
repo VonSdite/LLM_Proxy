@@ -13,9 +13,13 @@ from pathlib import Path
 from typing import Any
 from weakref import ReferenceType, ref
 
+from gevent.lock import RLock
+
 from ..application.app_context import AppContext, Logger
 from ..external.llm_provider import LLMProvider
 from ..hooks import HookContext, HookModule
+from ..utils.blocking_io import blocking_io, run_blocking
+from ..utils.concurrency import synchronized
 from .provider_config import ProviderConfigSchema, RuntimeProviderSpec
 
 HookFileSignature = tuple[int, int]
@@ -86,7 +90,9 @@ class ProviderRuntimeFactory:
         self._base_dir = ctx.root_path.resolve()
         self._logger: Logger = ctx.logger
         self._hook_cache: dict[str, _HookCacheEntry] = {}
+        self._hook_lock = RLock()
 
+    @synchronized("_hook_lock")
     def clear_cache(self) -> None:
         """清理 hook 缓存。"""
         self._hook_cache.clear()
@@ -129,6 +135,7 @@ class ProviderRuntimeFactory:
             return None
         return _ReloadingHookProxy(self, hook_path)
 
+    @synchronized("_hook_lock")
     def _load_hook(self, hook_path: str | None) -> HookModule | None:
         """按路径加载 hook 模块，并按文件签名复用。"""
         if not hook_path:
@@ -173,6 +180,7 @@ class ProviderRuntimeFactory:
         self._hook_cache[cache_key] = _HookCacheEntry(signature=signature)
         return None
 
+    @blocking_io
     def _resolve_hook_file(self, hook_path: str) -> Path | None:
         """解析 Hook 文件路径，限制在 hooks 目录内。"""
         raw_hook_path = Path(hook_path)
@@ -190,6 +198,7 @@ class ProviderRuntimeFactory:
         return hook_file
 
     @staticmethod
+    @blocking_io
     def _read_hook_signature(hook_file: Path) -> HookFileSignature | None:
         """读取 Hook 文件签名。"""
         try:
@@ -202,7 +211,7 @@ class ProviderRuntimeFactory:
 
     def _load_hook_from_file(self, hook_file: Path, signature: HookFileSignature) -> HookModule | None:
         """从 Hook 文件创建新实例。"""
-        if not hook_file.exists():
+        if not run_blocking(hook_file.exists):
             self._logger.warning("Hook file not found: %s", hook_file)
             return None
 
@@ -210,6 +219,7 @@ class ProviderRuntimeFactory:
         hook_dir = str(hook_file.parent)
         inserted_paths: list[str] = []
         try:
+            source = run_blocking(hook_file.read_text, encoding="utf-8")
             if root_dir not in sys.path:
                 sys.path.insert(0, root_dir)
                 inserted_paths.append(root_dir)
@@ -218,7 +228,7 @@ class ProviderRuntimeFactory:
                 inserted_paths.append(hook_dir)
 
             hook_name = hook_file.stem
-            normalized_path = hook_file.resolve().as_posix().lower()
+            normalized_path = hook_file.as_posix().lower()
             path_hash = hashlib.sha1(normalized_path.encode("utf-8")).hexdigest()[:12]
             module_name = f"hook_{hook_name}_{path_hash}_{signature[0]}_{signature[1]}"
             spec = importlib.util.spec_from_file_location(module_name, hook_file)
@@ -226,7 +236,6 @@ class ProviderRuntimeFactory:
                 module = importlib.util.module_from_spec(spec)
                 sys.modules[module_name] = module
                 try:
-                    source = hook_file.read_text(encoding="utf-8")
                     exec(compile(source, str(hook_file), "exec"), module.__dict__)
                 finally:
                     sys.modules.pop(module_name, None)

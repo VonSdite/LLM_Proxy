@@ -25,6 +25,14 @@ from ..utils.concurrency import synchronized
 from ..utils.local_time import format_local_datetime, now_local_datetime, parse_local_datetime
 
 
+class ModelMappingCooldownError(ValueError):
+    """全部运行目标处于 429 冷却，等待最早恢复时间。"""
+
+    def __init__(self, retry_after: int):
+        super().__init__("All model mapping targets are rate limited")
+        self.retry_after = retry_after
+
+
 class ModelListProvider(Protocol):
     """提供当前可路由模型目录。"""
 
@@ -298,7 +306,7 @@ class ModelMappingService:
 
     @synchronized("_state_lock")
     def acquire_target(self, mapping_id: str, excluded_target_ids: Iterable[str] = ()) -> SelectedModelMappingTarget:
-        """按映射策略选择目标，正常候选为空时始终选择最高优先级运行时目标。"""
+        """按映射策略选择目标，故障回退遵守仍有效的 429 冷却。"""
         normalized_id = normalize_model_mapping_id(mapping_id)
         if not self.has_mapping(normalized_id):
             raise ValueError(f"模型映射不可用: {normalized_id}")
@@ -322,6 +330,14 @@ class ModelMappingService:
         using_failure_fallback = not candidates
         if using_failure_fallback:
             candidates = [target for target in mapping["targets"] if target["model_id"] in available_runtime_ids]
+            cooldowns = {
+                target["model_id"]: deadline
+                for target in candidates
+                if (deadline := self._rate_limit_deadline(runtime_states.get(target["model_id"], {}), now)) is not None
+            }
+            candidates = [target for target in candidates if target["model_id"] not in cooldowns]
+            if not candidates and cooldowns:
+                raise ModelMappingCooldownError(max(1, math.ceil((min(cooldowns.values()) - now).total_seconds())))
         if not candidates:
             raise ValueError(f"模型映射没有可用目标: {normalized_id}")
         current_target_id = self._repository.get_current_target(normalized_id)
@@ -340,8 +356,16 @@ class ModelMappingService:
         mapping = self._repository.get_mapping(selection.mapping_id)
         if mapping is None or not any(target["model_id"] == selection.target_model_id for target in mapping["targets"]):
             return
+        runtime = self._repository.list_target_runtime_states(selection.mapping_id).get(selection.target_model_id, {})
+        if self._rate_limit_deadline(runtime, now_local_datetime()) is not None:
+            return
         self._repository.restore_target(selection.mapping_id, selection.target_model_id)
         self._repository.set_current_target(selection.mapping_id, selection.target_model_id)
+
+    @staticmethod
+    def _rate_limit_deadline(runtime, now):
+        deadline = parse_local_datetime(runtime.get("cooldown_until"))
+        return deadline if runtime.get("last_status_code") == 429 and deadline is not None and deadline > now else None
 
     @synchronized("_state_lock")
     def restore_codex_quota_targets(self, recovered_plan_type: str) -> int:
@@ -383,6 +407,9 @@ class ModelMappingService:
             return
         runtime = self._repository.list_target_runtime_states(selection.mapping_id).get(selection.target_model_id, {})
         failure_action = self._classify_failure_action(status_code)
+        rate_limit_deadline = self._rate_limit_deadline(runtime, now_local_datetime())
+        if rate_limit_deadline is not None and status_code != 429 and failure_action != "auto_disable":
+            return
         failure_reason = error_type or (f"http_{status_code}" if status_code is not None else "upstream_error")
         auto_disabled = bool(runtime.get("auto_disabled"))
         disabled_reason = runtime.get("disabled_reason")
@@ -395,7 +422,8 @@ class ModelMappingService:
             cooldown_seconds = self._parse_retry_after_seconds(response_headers)
             if cooldown_seconds is None:
                 cooldown_seconds = int(mapping["cooldown_seconds_on_429"])
-            cooldown_until = format_local_datetime(now_local_datetime() + timedelta(seconds=cooldown_seconds))
+            deadline = now_local_datetime() + timedelta(seconds=cooldown_seconds)
+            cooldown_until = format_local_datetime(max(deadline, rate_limit_deadline or deadline))
             disabled_reason = failure_reason
         elif not auto_disabled and not cooldown_until:
             disabled_reason = None
