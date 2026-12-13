@@ -794,6 +794,48 @@
   },
   {
     "ids": [
+      "minimax-m4"
+    ],
+    "label": "MiniMax M4 官方上下文和输出参数",
+    "context": 1000000,
+    "output": 131072,
+    "candidates": {
+      "context": [
+        {
+          "value": 1000000,
+          "kind": "official",
+          "label": "官方上下文 1,000,000",
+          "sourceUrl": "https://platform.minimax.io/docs/api-reference/text-openai-api",
+          "checkedAt": "2026-12-13"
+        }
+      ],
+      "compact": [
+        {
+          "value": 60,
+          "kind": "fallback",
+          "label": "建议压缩阈值"
+        }
+      ],
+      "output": [
+        {
+          "value": 131072,
+          "kind": "official",
+          "label": "官方推荐输出 131,072（含思考）",
+          "sourceUrl": "https://platform.minimax.io/docs/api-reference/text-chat-openai",
+          "checkedAt": "2026-12-13"
+        },
+        {
+          "value": 262144,
+          "kind": "official",
+          "label": "官方输出上限 262,144（含思考）",
+          "sourceUrl": "https://platform.minimax.io/docs/api-reference/text-chat-openai",
+          "checkedAt": "2026-12-13"
+        }
+      ]
+    }
+  },
+  {
+    "ids": [
       "minimax-m3.1-flash",
       "minimax-m3"
     ],
@@ -1869,6 +1911,42 @@
           "label": "模型目录最大输出 64,000",
           "sourceUrl": "https://docs.anthropic.com/en/docs/about-claude/models/overview",
           "checkedAt": "2026-09-24"
+        }
+      ]
+    }
+  },
+  {
+    "ids": [
+      "gpt-6.3-astra"
+    ],
+    "label": "GPT-6.3 Astra 官方参数",
+    "context": 1050000,
+    "compact": 85,
+    "output": 128000,
+    "candidates": {
+      "context": [
+        {
+          "value": 1050000,
+          "kind": "official",
+          "label": "API 文档上下文 1,050,000",
+          "sourceUrl": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+          "checkedAt": "2026-12-13"
+        }
+      ],
+      "compact": [
+        {
+          "value": 85,
+          "kind": "fallback",
+          "label": "GPT 建议压缩阈值 85"
+        }
+      ],
+      "output": [
+        {
+          "value": 128000,
+          "kind": "official",
+          "label": "API 文档最大输出 128,000",
+          "sourceUrl": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+          "checkedAt": "2026-12-13"
         }
       ]
     }

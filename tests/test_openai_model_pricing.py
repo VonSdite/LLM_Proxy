@@ -20,7 +20,9 @@ class OpenAIModelPricingTests(unittest.TestCase):
         }
         for model, expected in (
             ("gpt-6-cyber", 2.64),
-            ("gpt-6-rosalind", 1.98),
+            ("gpt-6-rosalind", 1.32),
+            ("gpt-6.2-astra-law", 1.048),
+            ("gpt-6.3-astra-healthcare", 1.048),
             ("gpt-6-astra-law", 1.32),
             ("gpt-rosalind-research", 0.66),
             ("gpt-rosalind-discovery", 0.66),
@@ -31,7 +33,9 @@ class OpenAIModelPricingTests(unittest.TestCase):
                 self.assertAlmostEqual(expected, estimate_openai_request_cost_usd(model, usage))
         for model in ("gpt-daybreak-blue-latest", "gpt-daybreak-red-latest"):
             self.assertIsNone(estimate_openai_request_cost_usd(model, usage))
-        self.assertIsNone(estimate_openai_request_cost_usd("gpt-6-cyber", {**usage, "prompt_tokens": 300_000}))
+        self.assertAlmostEqual(
+            12.78, estimate_openai_request_cost_usd("gpt-6-cyber", {**usage, "prompt_tokens": 300_000})
+        )
         self.assertIsNone(estimate_openai_request_cost_usd("gpt-6-cyber", {**usage, "service_tier": "fast"}))
         self.assertIsNone(
             estimate_openai_request_cost_usd("gpt-5.5-cyber", {**usage, "cache_creation_input_tokens": 10_000})
@@ -61,7 +65,7 @@ class OpenAIModelPricingTests(unittest.TestCase):
         self.assertAlmostEqual(2.75, estimate_openai_request_cost_usd("gpt-6.1-terra", usage) or 0)
         self.assertAlmostEqual(5.5, estimate_openai_request_cost_usd("gpt-6-sol", usage) or 0)
         self.assertAlmostEqual(0.275, estimate_openai_request_cost_usd("gpt-6-luna", usage) or 0)
-        self.assertAlmostEqual(11.0, estimate_openai_request_cost_usd("gpt-5.6-sol", usage) or 0)
+        self.assertAlmostEqual(14.5, estimate_openai_request_cost_usd("gpt-5.6-sol", usage) or 0)
         self.assertAlmostEqual(5.8, estimate_openai_request_cost_usd("gpt-5.6-terra", usage) or 0)
         self.assertAlmostEqual(0.58, estimate_openai_request_cost_usd("gpt-5.6-luna", usage) or 0)
         self.assertAlmostEqual(3.15, estimate_openai_request_cost_usd("gpt-5.3-codex", usage) or 0)
@@ -85,7 +89,7 @@ class OpenAIModelPricingTests(unittest.TestCase):
         self.assertAlmostEqual(0.3, estimate_openai_request_cost_usd("gpt-6-sol", usage) or 0)
         self.assertAlmostEqual(0.015, estimate_openai_request_cost_usd("gpt-6-luna", usage) or 0)
         self.assertAlmostEqual(0.6, estimate_openai_request_cost_usd("gpt-5.6", usage) or 0)
-        self.assertAlmostEqual(0.6, estimate_openai_request_cost_usd("gpt-5.6-sol", usage) or 0)
+        self.assertAlmostEqual(0.8, estimate_openai_request_cost_usd("gpt-5.6-sol", usage) or 0)
         self.assertAlmostEqual(0.32, estimate_openai_request_cost_usd("gpt-5.6-terra", usage) or 0)
         self.assertAlmostEqual(0.032, estimate_openai_request_cost_usd("gpt-5.6-luna", usage) or 0)
         self.assertAlmostEqual(0.315, estimate_openai_request_cost_usd("gpt-5.3-codex", usage) or 0)
@@ -111,7 +115,7 @@ class OpenAIModelPricingTests(unittest.TestCase):
         self.assertAlmostEqual(0.3, estimate_openai_request_cost_usd("gpt-6.1-terra", usage) or 0)
         self.assertAlmostEqual(0.6, estimate_openai_request_cost_usd("gpt-6-sol", usage) or 0)
         self.assertAlmostEqual(0.03, estimate_openai_request_cost_usd("gpt-6-luna", usage) or 0)
-        self.assertAlmostEqual(1.2, estimate_openai_request_cost_usd("gpt-5.6-sol", usage) or 0)
+        self.assertAlmostEqual(1.6, estimate_openai_request_cost_usd("gpt-5.6-sol", usage) or 0)
         self.assertAlmostEqual(0.64, estimate_openai_request_cost_usd("gpt-5.6-terra", usage) or 0)
         self.assertAlmostEqual(0.064, estimate_openai_request_cost_usd("gpt-5.6-luna", usage) or 0)
         self.assertAlmostEqual(0.63, estimate_openai_request_cost_usd("gpt-5.3-codex", usage) or 0)
@@ -151,6 +155,8 @@ class OpenAIModelPricingTests(unittest.TestCase):
 
         for service_tier, multiplier in (("standard", 1), ("fast", 2), ("priority", 2)):
             for model_name, prompt_tokens, standard_cost in (
+                ("gpt-6.3-astra", 272_000, 1.856),
+                ("gpt-6.3-astra", 272_001, 3.512016),
                 ("gpt-6.2-astra", 272_000, 1.856),
                 ("gpt-6.2-astra", 272_001, 3.512016),
                 ("gpt-6.2-sol", 272_000, 0.464),

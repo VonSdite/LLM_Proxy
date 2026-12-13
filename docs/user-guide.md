@@ -163,9 +163,11 @@ Claude 支持权限模式（含 `bypassPermissions`）、命令沙箱和运行�
 
 模型参数输入显示当前文件值，推荐菜单保留模型对应的全部候选值、模型名称及来源说明；切换模型和手填外部模型 ID 更新候选，选择候选后填入参数。Claude 优先参考主模型或唯一已配置模型；主模型为空且其他模型不一致时，菜单直接列出各模型的候选值。各模型旁的问号提供上下文和最大输出参考值，未识别模型显示通用候选。Codex 的压缩上限与 opencode 的压缩预留显示在压缩阈值标题旁，数值输入失焦且内容变化时更新，选择候选值时即时更新。
 
-Codex 记忆设置对应 `features.memories`，支持启用、禁用和不设置；未配置时显示不设置，主动选择不设置时移除该字段。
+Codex 的“记忆”“子代理”和“多代理 V2”分别对应 `features.memories`、`agents.enabled` 和 `features.multi_agent_v2`。每项可独立选择启用、禁用或不设置。未配置时显示“不设置”，主动选择“不设置”时仅移除对应字段。
 
 Claude 的五项模型设置（主模型、Haiku、Opus、Sonnet、Fable）、顶部“一键设置模型”以及 Codex、Opencode v1 / v2、Hermes 的默认模型均支持“不设置”；外部服务地址下可直接清空模型输入。Claude 一键选择“不设置”同时清空五项。保存时删除当前文件的对应模型覆盖，重新打开保持“不设置”，连接与已注册模型列表保留。Hermes 仅删除 `model.default`。客户端最终使用的模型由其他配置或默认规则决定，并需在目标服务可用。
+
+GPT-6.3 Astra 的上下文窗口为 1,050,000 Token，最大输出为 128,000 Token。MiniMax-M4 的上下文窗口为 1,000,000 Token，推荐输出为 131,072 Token，可选上限为 262,144 Token。
 
 模型参数表位于 [`src/config/agent_model_limits.json`](../src/config/agent_model_limits.json)，新增模型、别名和候选值的格式见 [Agent 模型参数表维护](agent-configuration.md)。执行 `uv run python scripts/check_agent_model_limits.py` 可检查表内命名、数值与候选一致性。
 
@@ -426,11 +428,13 @@ oauth:
 
 ### 3. 维护模型目录
 
-Codex OAuth 模型在 `/oauth` 页面维护。添加后，如果至少有一个 Codex 认证文件，`GET /v1/models` 会返回这些模型。模型示例：
+Codex OAuth 模型在 `/oauth` 页面维护。初始目录包含 `gpt-6.3-astra`。已有目录可通过添加内置模型补齐缺失的模型 ID，已保存的模型会保留。
+
+至少有一个 Codex 认证文件时，`GET /v1/models` 会返回这些模型。模型示例：
 
 ```json
 {
-  "id": "gpt-5.4",
+  "id": "gpt-6.3-astra",
   "provider_name": "codex",
   "source_format": "openai_responses",
   "target_formats": ["openai_chat", "openai_responses", "claude_chat"]
@@ -443,7 +447,7 @@ Codex OAuth 模型在 `/oauth` 页面维护。添加后，如果至少有一个 
 curl http://127.0.0.1:8080/v1/responses \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gpt-5.4",
+    "model": "gpt-6.3-astra",
     "input": "用一句话介绍 LLM_Proxy",
     "stream": false
   }'

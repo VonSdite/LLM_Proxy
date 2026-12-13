@@ -408,6 +408,28 @@ test('已有 Claude 缺失项显示不设置，新建文件使用约定默认值
   }
 })
 
+test('Codex 子代理和多代理 V2 独立回显、切换和清除', async ({ page }) => {
+  const fixture = await mockAdmin(page)
+  const managed = fixture.snapshot.files.codex!.managed
+  managed['agents.enabled'] = true
+  managed['features.multi_agent_v2'] = false
+  await page.goto('/agents')
+  await page.getByRole('tab', { name: 'Codex', exact: true }).click()
+  const agents = page.getByRole('combobox', { name: '子代理', exact: true })
+  const v2 = page.getByRole('combobox', { name: '多代理 V2', exact: true })
+  await expect(agents).toHaveText('启用')
+  await expect(v2).toHaveText('禁用')
+  await agents.click()
+  await page.getByRole('option', { name: '不设置', exact: true }).click()
+  await v2.click()
+  await page.getByRole('option', { name: '启用', exact: true }).click()
+  const preview = () =>
+    (fixture.calls.filter((c) => c.path.endsWith('/preview')).at(-1)?.body as PreviewInput)?.draft
+  await expect.poll(() => preview()?.runtime.multiAgentV2).toBe('enabled')
+  expect(preview()?.clearFields).toContain('runtime.agentsEnabled')
+  await expect(agents).toHaveText('不设置')
+})
+
 test('代理绕过合并本服务地址，TLS 校验选择与 Codex .env 路径随表单工作', async ({ page }) => {
   const fixture = await mockAdmin(page)
   await page.goto('/agents')

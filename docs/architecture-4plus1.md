@@ -657,7 +657,7 @@ OAuth 模型是数据平面的例外路由：
   - 普通 Codex 数据面请求按模型、账号计划、responses-lite 标记和默认图片模型决定是否携带 `image_generation` 工具
   - OpenAI Images 数据面请求固定使用 Codex OAuth 文本模型作为主请求模型，并用图片模型作为 `image_generation` 工具模型
   - 使用内置日期化价格快照按响应模型优先估算单次 API 美元等价费用；未知模型或不完整 Token 用量不产生费用值
-  - 当前价格快照日期为 `2026-11-09`，数据源为 OpenAI 官方 API 价格表，内置数据位于 `src/config/openai_model_catalog.json`
+  - 当前价格快照日期为 `2026-12-13`，数据源为 OpenAI 官方 API 价格表，内置数据位于 `src/config/openai_model_catalog.json`
 - `ClaudeProxyService`
   - 每次 Claude 数据面请求读取当前 `oauth.proxy_mode`、`oauth.proxy` 与 `oauth.verify_ssl`
 

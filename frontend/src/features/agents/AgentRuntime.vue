@@ -168,6 +168,18 @@ const fields = computed<
             options: tri,
           },
           noProxyField.value,
+          {
+            key: 'agentsEnabled',
+            label: '子代理',
+            help: '允许 Codex 将任务分派给子代理，写入 agents.enabled。选择“不设置”时移除此字段，保留已有的子代理定义。',
+            options: tri,
+          },
+          {
+            key: 'multiAgentV2',
+            label: '多代理 V2',
+            help: '控制 Codex 的多代理 V2 功能，写入 features.multi_agent_v2。选择“不设置”时仅移除此字段。实际支持情况取决于 Codex 版本。',
+            options: tri,
+          },
         ]
       : [
           {

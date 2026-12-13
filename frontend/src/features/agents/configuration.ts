@@ -265,6 +265,8 @@ export function createDraft(
         sandboxMode: textValue(m.sandbox_mode),
         approvalPolicy: textValue(m.approval_policy),
         memories: triState(m['features.memories']),
+        agentsEnabled: triState(m['agents.enabled']),
+        multiAgentV2: triState(m['features.multi_agent_v2']),
         noProxy: textValue(files.codexEnv!.managed.NO_PROXY),
       },
       limits: {

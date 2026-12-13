@@ -504,6 +504,38 @@ class AgentConfigServiceTests(AgentConfigFixture):
         self.assertEqual("uvx", saved["mcp_servers"]["test"]["command"])
         self.assertIn("# 功能设置", text)
 
+    def test_codex_agent_switches_are_independent(self):
+        path = Path(self.snapshot()["files"]["codex"]["path"])
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            '[agents]\nmax_threads = 4\n[agents.review]\ndescription = "Review"\n'
+            "[features]\nmulti_agent = false\nmemories = true\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        data = draft("codex")
+        data["runtime"] = {"agentsEnabled": "enabled", "multiAgentV2": "disabled"}
+        managed = self.save("codex", data)["files"]["codex"]["managed"]
+        self.assertIs(managed["agents.enabled"], True)
+        self.assertIs(managed["features.multi_agent_v2"], False)
+        self.assertFalse(self.preview("codex", data)["hasChanges"])
+        data["runtime"] = {"agentsEnabled": "disabled", "multiAgentV2": "enabled"}
+        managed = self.save("codex", data)["files"]["codex"]["managed"]
+        self.assertIs(managed["agents.enabled"], False)
+        self.assertIs(managed["features.multi_agent_v2"], True)
+        for key, field in (("agentsEnabled", "agents.enabled"), ("multiAgentV2", "features.multi_agent_v2")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                desired_fields("codex", {**data, "runtime": {key: "invalid"}}, [])
+            data["runtime"][key] = "unset"
+            data["clearFields"] = [f"runtime.{key}"]
+            preview = self.preview("codex", data)
+            self.assertEqual([field], [row["path"] for row in preview["rows"] if row["kind"] == "remove"])
+            result = self.service.apply(self.owner, "local", preview["token"])
+            self.assertNotIn(field, result["files"]["codex"]["managed"])
+        saved = parse_document("codex", path.read_text(encoding="utf-8"))
+        self.assertEqual({"max_threads": 4, "review": {"description": "Review"}}, saved["agents"])
+        self.assertEqual({"multi_agent": False, "memories": True}, saved["features"])
+
     def test_codex_memories_missing_value_keeps_defaults_and_rejects_invalid_choices(self):
         data = draft("codex")
         for value in (True, "true", "false", "invalid"):

@@ -34,6 +34,11 @@ CLAUDE_MODES = {
 }
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 PROXY_PROVIDER = "proxy"
+CODEX_BOOLEAN_FIELDS = {
+    "memories": ("features", "memories"),
+    "agentsEnabled": ("agents", "enabled"),
+    "multiAgentV2": ("features", "multi_agent_v2"),
+}
 MISSING = object()
 _DOTENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DOTENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
@@ -371,7 +376,7 @@ def _explicit_clears(agent: str, draft: dict, result: dict) -> dict:
                 "model": (agent, ("model",)),
                 "limits.context": (agent, ("model_context_window",)),
                 "limits.compact": (agent, ("model_auto_compact_token_limit",)),
-                "runtime.memories": (agent, ("features", "memories")),
+                **{f"runtime.{key}": (agent, path) for key, path in CODEX_BOOLEAN_FIELDS.items()},
             }
         )
     else:
@@ -537,9 +542,10 @@ def desired_fields(agent: str, draft: dict, catalog: list[str]) -> dict[str, dic
             value = _choice(runtime.get(setting), choices, name)
             if value:
                 fields[(name,)] = value
-        memories = _choice(runtime.get("memories", "unset"), ("unset", "enabled", "disabled"), "Codex memories")
-        if memories in ("enabled", "disabled"):
-            fields[("features", "memories")] = memories == "enabled"
+        for key, path in CODEX_BOOLEAN_FIELDS.items():
+            mode = _choice(runtime.get(key, "unset"), ("unset", "enabled", "disabled"), ".".join(path))
+            if mode in ("enabled", "disabled"):
+                fields[path] = mode == "enabled"
         no_proxy = _no_proxy(runtime)
         return _explicit_clears(
             agent,
@@ -660,7 +666,8 @@ def visible_fields(target: str, data: dict) -> dict[str, Any]:
             "approval_policy",
         ):
             include((key,))
-        include(("features", "memories"))
+        for path in CODEX_BOOLEAN_FIELDS.values():
+            include(path)
         for provider in data.get("model_providers", {}) if isinstance(data.get("model_providers", {}), dict) else ():
             for name in ("name", "base_url", "wire_api", "requires_openai_auth"):
                 include(("model_providers", provider, name))

@@ -2044,7 +2044,8 @@ class CodexOAuthServiceTests(unittest.TestCase):
 
         model_ids = [model["id"] for model in result["models"]]
         self.assertEqual(list(DEFAULT_CODEX_MODEL_IDS), model_ids)
-        self.assertIn("gpt-6.2-astra", model_ids)
+        self.assertIn("gpt-6.3-astra", model_ids)
+        self.assertNotIn("gpt-6.2-astra", model_ids)
         self.assertIn("gpt-6.2-sol", model_ids)
         self.assertIn("gpt-6.1-sol", model_ids)
         self.assertNotIn("gpt-5.6-sol", model_ids)
@@ -2107,7 +2108,8 @@ class CodexOAuthServiceTests(unittest.TestCase):
             restored_ids = [model["id"] for model in restored["models"]]
 
             self.assertEqual(saved_ids, restored_ids[:2])
-            self.assertIn("gpt-6.2-astra", restored_ids)
+            self.assertIn("gpt-6.3-astra", restored_ids)
+            self.assertNotIn("gpt-6.2-astra", restored_ids)
             self.assertIn("gpt-6.2-sol", restored_ids)
             self.assertEqual(len(restored_ids), len(set(restored_ids)))
             self.assertEqual(restored_ids, json.loads(models_file.read_text(encoding="utf-8")))

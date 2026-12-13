@@ -248,7 +248,7 @@ class AgentExtensions:
                             "approval_policy",
                         )
                     ],
-                    (agent, ("features", "memories")),
+                    *((agent, item) for item in documents.CODEX_BOOLEAN_FIELDS.values()),
                     ("codexEnv", ("NO_PROXY",)),
                 ]
             else:

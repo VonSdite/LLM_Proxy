@@ -200,7 +200,9 @@ Claude Code 监听 settings 的变化。cc-switch 对 Claude Code `2.1.318` 的�
 
 ### 3.1 Codex
 
-API 服务配置、模型、思考强度、上下文窗口、压缩 Token 阈值、服务处理档位、沙箱范围、确认策略和 `features.memories` 的最低版本均未确认。官方字段列表不提供首次支持版本表，不能仅依据字段存在推断旧版兼容。
+API 服务配置、模型、思考强度、上下文窗口、压缩 Token 阈值、服务处理档位、沙箱范围、确认策略、`features.memories`、`agents.enabled` 和 `features.multi_agent_v2` 的最低版本均未确认。官方字段列表不提供首次支持版本表，不能仅依据字段存在推断旧版兼容。
+
+“子代理”控制 `[agents]` 下的 `enabled`，“多代理 V2”控制 `[features]` 下的 `multi_agent_v2`。启用和禁用分别写入布尔值 `true` 和 `false`。选择“不设置”仅移除对应键，保留子代理定义和 `features.multi_agent` 等其他设置。
 
 表单固定写入 `model_provider: proxy` 和 `model_providers.proxy`，模型 ID 保持完整的 Proxy 路由格式。
 
