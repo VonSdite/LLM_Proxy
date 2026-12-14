@@ -138,6 +138,7 @@ async function closeNetwork() {
             </UiSwitch>
             <UiHelpPopover label="Responses Lite 兼容模式说明">
               将 Codex OAuth 的 Lite 请求转换为标准 Responses，允许支持生图的账号使用默认图片模型。
+              同机且可定位项目时，原图按会话保存到项目的 .codex/generated_images 目录。
               转换可能影响缓存命中率和 Token 用量。
             </UiHelpPopover>
           </div>

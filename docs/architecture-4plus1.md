@@ -287,6 +287,7 @@ decoder
   - 使用 `data/oauth/codex/*.json` 中的 OAuth access token 请求 Codex backend
   - 通过 HTTP Responses / SSE 处理原生 Codex 请求，透传轮次、窗口和线程请求头，默认透传 Responses-Lite 请求头，上游认证头来自候选 OAuth 账号
   - `oauth.responses_lite_compatibility_enabled` 默认关闭。开启时，普通 Responses 入口按请求头或客户端元数据识别 Lite 请求，在选择账号前调用 `src/translators/codex_responses_lite.py`，清理两处 Lite 标记及 `reasoning.context=all_turns`，将 `input` 中的 `additional_tools` 声明合并到顶层 `tools`。账号重试复用转换结果，按当前候选账号判断生图能力。压缩入口保留独立处理链路。
+  - `CodexLocalImages` 仅处理同机 Lite 转换请求。代理核对连接地址、客户端 IP、线程和安装标识，在原生线程池内以只读模式查询本机 Codex 状态库 `threads.cwd`，将上游完成的图片保存到该项目的 `.codex/generated_images/<线程 ID>/`。目录仅取自未归档线程的本地记录。流式和非流式响应均保留原始结果，保存失败只记录警告。请求内按图片 ID 去重，后续轮次按历史 ID 查找已有文件并向上游附加项目相对路径。
   - 会话标识优先采用 `prompt_cache_key`，其后采用 `Session-Id`、`Session_id`、`Thread-Id` 或 Claude metadata 中的 session；缺少标识时为当前请求生成 UUID，账号切换和认证重试复用同一标识
   - 上游 `prompt_cache_key`、`Session-Id` 和 `Session_id` 使用同一会话标识，`X-Codex-Routing-Hint` 采用最终上游模型和服务档位
   - `service_tier=fast` 规范化为 `priority`，同时支持 `ultrafast`；保留搜索来源 include 和 `stream_options.reasoning_summary_delivery`
@@ -1701,6 +1702,9 @@ sequenceDiagram
     Controller->>CodexProxy: proxy_request()
     opt Responses Lite 请求且启用兼容模式
         CodexProxy->>CodexProxy: 清理 Lite 标记和推理上下文参数，合并工具声明
+        opt 本机 Codex 线程和安装标识匹配
+            CodexProxy->>CodexLocalImages: 从本地线程记录定位项目，按历史图片 ID 附加相对路径
+        end
     end
     CodexProxy->>CodexOAuth: iter_auth_candidates_for_model()
     CodexOAuth->>CodexOAuth: 过滤人工禁用/认证失败/额度禁用文件，并优先最近成功认证文件
@@ -1755,6 +1759,9 @@ sequenceDiagram
         CodexProxy->>CodexOAuth: record_auth_file_failure()
         CodexProxy->>CodexProxy: 下一候选认证文件重新进入请求、转换、编码与首块预取
     else 下游流已提交
+        opt 同机 Lite 生图返回完成的图片
+            CodexProxy->>CodexLocalImages: 按项目和线程保存原图，失败时保留原始响应
+        end
         CodexProxy-->>Controller: 下游协议响应 + prefetched bytes
         Controller-->>Client: first stream chunk
         alt response.completed / response.done

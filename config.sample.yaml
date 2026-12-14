@@ -52,7 +52,7 @@ oauth:
   verify_ssl: false
   # 是否对 OAuth 上游（Codex / Claude）请求启用安全脱敏；默认 false。
   safe_desensitization_enabled: false
-  # 将 Codex OAuth 的 Responses Lite 请求转换为标准 Responses，支持上游原生生图工具。
+  # 将 Codex OAuth 的 Lite 请求转换为标准 Responses，支持生图。同机且可定位会话项目时，按线程保存至项目的 .codex/generated_images 目录。
   responses_lite_compatibility_enabled: false
 
 auth_groups:

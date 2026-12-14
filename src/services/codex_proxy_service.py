@@ -14,7 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 import requests
-from flask import Response
+from flask import Response, has_request_context, request
 
 from ..application.app_context import AppContext
 from ..proxy_core import (
@@ -30,7 +30,7 @@ from ..translators.codex_compat import CodexRequestCompatibility, CodexResponseA
 from ..translators.codex_responses_lite import LITE_METADATA_KEY, convert_lite_body
 from ..translators.registry import OpenAIResponsesClaudeTranslator, OpenAIResponsesTranslator
 from ..translators.tool_result_utils import UnsupportedToolResultContent
-from ..utils.net import build_module_request_proxies, build_requests_proxy_settings
+from ..utils.net import build_module_request_proxies, build_requests_proxy_settings, normalize_ip
 from ..utils.proxy_warning import (
     PROXY_WARNING_ERROR_CODE,
     PROXY_WARNING_STATUS_CODE,
@@ -38,6 +38,7 @@ from ..utils.proxy_warning import (
     request_with_proxy_warning_retry,
 )
 from ..utils.upstream_limits import buffer_error_response
+from .codex_local_images import CodexLocalImages
 from .codex_oauth_service import (
     CODEX_USER_AGENT,
     CodexAuthCandidate,
@@ -196,6 +197,7 @@ class CodexProxyService:
                 ),
             )
 
+        local_images = None
         if (
             target_format == "openai_responses"
             and route_name != "responses_compact"
@@ -204,6 +206,17 @@ class CodexProxyService:
         ):
             # 只转换本次请求的副本，账号重试和推理历史重放共用相同协议。
             request_data = convert_lite_body(request_data)
+            # 同时核对连接来源和代理解析后的地址，避免远程请求触发本地写入。
+            if (
+                has_request_context()
+                and normalize_ip(request.remote_addr) in {"127.0.0.1", "::1"}
+                and normalize_ip(client_ip) in {"127.0.0.1", "::1"}
+            ):
+                local_images = CodexLocalImages.for_request(
+                    request_data, self._get_header(request_headers, "Thread-Id"), self._logger
+                )
+                if local_images is not None:
+                    local_images.add_history_hint(request_data)
             request_headers = {
                 key: value
                 for key, value in request_headers.items()
@@ -254,6 +267,7 @@ class CodexProxyService:
                 on_stream_failure=on_stream_failure,
                 desensitize=desensitize,
                 replay_identity=replay_identity,
+                local_images=local_images,
             )
             if failure is not None:
                 if failure.error_code in {
@@ -484,6 +498,7 @@ class CodexProxyService:
         desensitize: bool = False,
         replay_identity: str | None = None,
         omit_reasoning_history: bool = False,
+        local_images: CodexLocalImages | None = None,
     ) -> tuple[Response | None, int, ProxyErrorInfo | None]:
         compact = route_name == "responses_compact"
         translator = self._translator_registry.get("openai_responses", target_format)
@@ -661,6 +676,7 @@ class CodexProxyService:
                     allow_auth_refresh_retry=allow_auth_refresh_retry,
                     desensitize=desensitize,
                     replay_identity=replay_identity,
+                    local_images=local_images,
                     omit_reasoning_history=True,
                 )
             if (
@@ -687,6 +703,7 @@ class CodexProxyService:
                         allow_auth_refresh_retry=False,
                         desensitize=desensitize,
                         replay_identity=replay_identity,
+                        local_images=local_images,
                         omit_reasoning_history=omit_reasoning_history,
                     )
                 if refresh_failure is not None:
@@ -772,6 +789,7 @@ class CodexProxyService:
         if bool(request_data.get("stream", False)):
             try:
                 stream_response = self._build_stream_response(
+                    local_images=local_images,
                     response=upstream_response,
                     translator=translator,
                     model_name=model_name,
@@ -802,6 +820,7 @@ class CodexProxyService:
 
         try:
             return self._build_nonstream_response(
+                local_images=local_images,
                 response=upstream_response,
                 translator=translator,
                 model_name=model_name,
@@ -1677,6 +1696,7 @@ class CodexProxyService:
         auth_file_name: str,
         auth_account_id: str,
         on_stream_failure: Callable[[dict[str, Any]], None] | None,
+        local_images: CodexLocalImages | None = None,
         privacy_context: OutboundPrivacyContext | None = None,
     ) -> Response:
         del route_name, client_ip
@@ -1735,6 +1755,8 @@ class CodexProxyService:
             try:
                 for event in decode_stream_events(response.iter_content(chunk_size=None), "sse_json"):
                     if event.kind == "json" and isinstance(event.payload, dict):
+                        if local_images is not None:
+                            local_images.observe(event.payload)
                         ProxyResponseBuilder._update_meta_from_payload(
                             meta,
                             event.payload,
@@ -1912,6 +1934,7 @@ class CodexProxyService:
         client_ip: str | None,
         auth_file_name: str,
         auth_account_id: str,
+        local_images: CodexLocalImages | None = None,
         privacy_context: OutboundPrivacyContext | None = None,
     ) -> tuple[Response | None, int, ProxyErrorInfo | None]:
         del route_name, client_ip
@@ -1921,6 +1944,8 @@ class CodexProxyService:
             for event in decode_stream_events(response.iter_content(chunk_size=None), "sse_json"):
                 if event.kind != "json" or not isinstance(event.payload, dict):
                     continue
+                if local_images is not None:
+                    local_images.observe(event.payload)
                 payload = translator.observe(event.payload)
                 event_type = str(event.payload.get("type") or event.event or "").strip()
                 if event_type in {"response.completed", "response.done", "response.incomplete"}:

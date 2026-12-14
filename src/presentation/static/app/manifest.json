@@ -6,12 +6,12 @@
       "index.html"
     ]
   },
-  "_FeatureSettings-C9nyImHB.css": {
-    "file": "assets/FeatureSettings-C9nyImHB.css",
-    "src": "_FeatureSettings-C9nyImHB.css"
+  "_FeatureSettings-BMqlRyLz.css": {
+    "file": "assets/FeatureSettings-BMqlRyLz.css",
+    "src": "_FeatureSettings-BMqlRyLz.css"
   },
-  "_FeatureSettings-CsDV1Swm.js": {
-    "file": "assets/FeatureSettings-CsDV1Swm.js",
+  "_FeatureSettings-CZMBp-Ps.js": {
+    "file": "assets/FeatureSettings-CZMBp-Ps.js",
     "name": "FeatureSettings",
     "imports": [
       "index.html",
@@ -22,7 +22,7 @@
       "_DesensitizationHelp-u9d50GuR.js"
     ],
     "css": [
-      "assets/FeatureSettings-C9nyImHB.css"
+      "assets/FeatureSettings-BMqlRyLz.css"
     ]
   },
   "_JsonImportDialog--Mcq-dml.js": {
@@ -174,7 +174,7 @@
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_FeatureSettings-CsDV1Swm.js",
+      "_FeatureSettings-CZMBp-Ps.js",
       "_ModelPermissionPicker-DNSVjvr4.js",
       "_format-m8eyupno.js",
       "_useToggle-DwJ1LO_V.js",
@@ -226,7 +226,7 @@
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_FeatureSettings-CsDV1Swm.js",
+      "_FeatureSettings-CZMBp-Ps.js",
       "_useToggle-DwJ1LO_V.js",
       "_useRequest-CEAD-U-a.js",
       "_format-m8eyupno.js",
