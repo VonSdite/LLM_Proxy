@@ -1236,6 +1236,8 @@ class ProxyResponseBuilder:
                             "id": response_id,
                             "object": "response",
                             "status": "failed",
+                            "background": False,
+                            "output": [],
                             "error": {
                                 "message": message,
                                 "type": error_type,

@@ -5,15 +5,7 @@ import { useFeatureSettings } from './useFeatureSettings'
 import ProxySettings from '@/features/shared/ProxySettings.vue'
 import DesensitizationHelp from '@/features/shared/DesensitizationHelp.vue'
 import { isProxyUrl } from '@/features/shared/proxy'
-import {
-  UiAlert,
-  UiButton,
-  UiDialog,
-  UiHelpPopover,
-  UiIconButton,
-  UiSwitch,
-  UiTooltip,
-} from '@/components/ui'
+import { UiAlert, UiButton, UiDialog, UiHelpPopover, UiSwitch } from '@/components/ui'
 
 const props = defineProps<{ group: 'oauth' | 'api_keys' }>()
 const emit = defineEmits<{ availability: [value: boolean] }>()
@@ -21,7 +13,7 @@ const { settings, loading, loadError, refresh, saving, error, dirty, available, 
   useFeatureSettings(props.group)
 const session = useSession()
 watch(available, (value) => emit('availability', value), { immediate: true })
-const networkOpen = ref(false)
+const networkOpen = defineModel<boolean>('networkOpen', { default: false })
 const proxyError = ref('')
 const enabled = computed(
   () => settings.value?.[props.group].enabled ?? !!session.context?.features[props.group],
@@ -76,16 +68,14 @@ async function closeNetwork() {
         </li>
       </ul>
     </UiHelpPopover>
-    <UiTooltip v-if="group === 'oauth'" text="网络设置">
-      <UiIconButton
-        :disabled="loading || !settings"
-        icon="settings"
-        label="网络设置"
-        :title="undefined"
-        aria-haspopup="dialog"
-        @click="networkOpen = true"
-      />
-    </UiTooltip>
+    <!-- OAuth 关闭时账号工具栏不可交互，仍允许预先配置网络。 -->
+    <UiButton
+      v-if="group === 'oauth' && settings && !available"
+      aria-haspopup="dialog"
+      @click="networkOpen = true"
+    >
+      网络管理
+    </UiButton>
     <UiAlert v-if="loadError || ((error || proxyError) && !networkOpen)">
       {{ loadError || `未保存：${error || proxyError}` }}
       <UiButton size="sm" :loading="loading || saving" @click="loadError ? refresh() : commit()">
@@ -95,7 +85,7 @@ async function closeNetwork() {
     <UiDialog
       v-if="settings && group === 'oauth'"
       v-model:open="networkOpen"
-      title="OAuth 网络设置"
+      title="OAuth 网络管理"
       :before-close="closeNetwork"
       @update:open="!$event && commit()"
     >
@@ -136,6 +126,19 @@ async function closeNetwork() {
             </UiSwitch>
             <UiHelpPopover label="OAuth 安全脱敏说明">
               <DesensitizationHelp scope="oauth" />
+            </UiHelpPopover>
+          </div>
+          <div class="network-switch">
+            <UiSwitch
+              v-model="settings.oauth.responses_lite_compatibility_enabled"
+              label="Responses Lite 兼容模式"
+              @update:model-value="commit"
+            >
+              Responses Lite 兼容模式
+            </UiSwitch>
+            <UiHelpPopover label="Responses Lite 兼容模式说明">
+              将 Codex OAuth 的 Lite 请求转换为标准 Responses，允许支持生图的账号使用默认图片模型。
+              转换可能影响缓存命中率和 Token 用量。
             </UiHelpPopover>
           </div>
         </div>

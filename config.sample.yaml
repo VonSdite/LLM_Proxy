@@ -52,6 +52,8 @@ oauth:
   verify_ssl: false
   # 是否对 OAuth 上游（Codex / Claude）请求启用安全脱敏；默认 false。
   safe_desensitization_enabled: false
+  # 将 Codex OAuth 的 Responses Lite 请求转换为标准 Responses，支持上游原生生图工具。
+  responses_lite_compatibility_enabled: false
 
 auth_groups:
   - name: openai-shared

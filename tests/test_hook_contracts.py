@@ -383,6 +383,17 @@ class HookContractsTests(unittest.TestCase):
                 self.assertEqual("exec", custom_call["name"])
                 self.assertEqual("ls", custom_call["input"])
 
+    def test_deepseek_hook_converts_flat_custom_tools_and_keeps_function_choice(self) -> None:
+        hook = self._load_hook_module("claude_responses_to_chat_deepseek_compat.py").Hook()
+        ctx = self._ctx(upstream_model="deepseek-v4-pro", provider_target_format="openai_responses")
+        flat = {"type": "custom", "name": "edit", "description": "Edit text"}
+        choice = {"type": "function", "function": {"name": "lookup"}}
+        lookup = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+        converted = hook.request_guard(ctx, {"tools": [flat, lookup], "tool_choice": choice})
+        self.assertEqual(choice, converted["tool_choice"])
+        self.assertEqual("edit", converted["tools"][0]["function"]["name"])
+        self.assertEqual(lookup, converted["tools"][1])
+
     def test_glm_hook_sets_preserved_thinking_when_reasoning_history_exists(self) -> None:
         module = self._load_hook_module("claude_responses_to_chat_glm_compat.py")
         hook = module.Hook()

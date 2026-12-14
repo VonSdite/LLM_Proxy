@@ -2928,7 +2928,13 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual("completed", translated["status"])
         self.assertEqual("Hello from chat", translated["output"][0]["content"][0]["text"])
         self.assertEqual(
-            {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+            {
+                "input_tokens": 3,
+                "output_tokens": 2,
+                "total_tokens": 5,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
             translated["usage"],
         )
         self.assertEqual("Be brief", translated["instructions"])
@@ -5754,6 +5760,12 @@ class ProxyServicePipelineTests(unittest.TestCase):
         self.assertIn(b"event: response.output_text.delta", stream_body)
         self.assertIn(b"event: response.completed", stream_body)
         self.assertIn(b'"delta": "Hi from chat"', stream_body)
+        events = [json.loads(line[6:]) for line in stream_body.splitlines() if line.startswith(b"data: ")]
+        responses = {event["type"]: event["response"] for event in events if "response" in event}
+        self.assertEqual([], responses["response.in_progress"]["output"])
+        usage = responses["response.completed"]["usage"]
+        self.assertEqual(0, usage["input_tokens_details"]["cached_tokens"])
+        self.assertEqual(0, usage["output_tokens_details"]["reasoning_tokens"])
         self.assertNotIn(b"[DONE]", stream_body)
         self.assertTrue(fake_response.closed)
 

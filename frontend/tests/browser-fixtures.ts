@@ -36,6 +36,7 @@ export async function mockAdmin(page: Page, authenticated = true) {
       proxy: '',
       verify_ssl: false,
       safe_desensitization_enabled: false,
+      responses_lite_compatibility_enabled: false,
     },
     api_keys: { enabled: true },
     model_mapping: { enabled: true },

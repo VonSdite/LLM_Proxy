@@ -293,6 +293,25 @@ class SettingsServiceTests(unittest.TestCase):
         self.assertTrue(result["settings"]["client_ip"]["real_ip_enabled"])
         self.assertEqual("X-Real-IP", result["settings"]["client_ip"]["real_ip_header"])
 
+    def test_lite_compatibility_is_opt_in_and_shared_by_both_settings_endpoints(self) -> None:
+        key = "responses_lite_compatibility_enabled"
+        oauth = self.service.get_system_settings()["oauth"]
+        self.assertFalse(oauth[key])
+        oauth[key] = True
+        self.service.update_oauth_settings({"oauth": oauth})
+        self.assertTrue(self.config_manager.is_oauth_responses_lite_compatibility_enabled())
+        self.assertTrue(yaml.safe_load(self.config_path.read_text(encoding="utf-8"))["oauth"][key])
+        settings = self.service.get_system_settings()
+        settings["oauth"].pop(key)
+        self.service.update_system_settings(settings)
+        self.assertTrue(self.service.get_system_settings()["oauth"][key])
+        settings["oauth"][key] = False
+        self.service.update_system_settings(settings)
+        self.assertFalse(self.config_manager.is_oauth_responses_lite_compatibility_enabled())
+        oauth[key] = "invalid"
+        with self.assertRaises(ValueError):
+            self.service.update_oauth_settings({"oauth": oauth})
+
     def test_update_oauth_settings_persists_network_flags(self) -> None:
         result = self.service.update_oauth_settings(
             {

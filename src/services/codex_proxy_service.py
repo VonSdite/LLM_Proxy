@@ -27,6 +27,7 @@ from ..proxy_core import (
 )
 from ..proxy_core.usage import public_usage_meta
 from ..translators.codex_compat import CodexRequestCompatibility, CodexResponseAdapter
+from ..translators.codex_responses_lite import LITE_METADATA_KEY, convert_lite_body
 from ..translators.registry import OpenAIResponsesClaudeTranslator, OpenAIResponsesTranslator
 from ..translators.tool_result_utils import UnsupportedToolResultContent
 from ..utils.net import build_module_request_proxies, build_requests_proxy_settings
@@ -194,6 +195,20 @@ class CodexProxyService:
                     error_code="missing_target_format",
                 ),
             )
+
+        if (
+            target_format == "openai_responses"
+            and route_name != "responses_compact"
+            and self._is_codex_responses_lite_request(request_data, request_headers)
+            and self._config_manager.is_oauth_responses_lite_compatibility_enabled()
+        ):
+            # 只转换本次请求的副本，账号重试和推理历史重放共用相同协议。
+            request_data = convert_lite_body(request_data)
+            request_headers = {
+                key: value
+                for key, value in request_headers.items()
+                if key.lower() != CODEX_RESPONSES_LITE_HEADER.lower()
+            }
 
         candidates = self._codex_oauth_service.iter_auth_candidates_for_model(model_name)
         if not candidates:
@@ -1375,7 +1390,7 @@ class CodexProxyService:
         client_metadata = body.get("client_metadata")
         if not isinstance(client_metadata, dict):
             return False
-        value = client_metadata.get("ws_request_header_x_openai_internal_codex_responses_lite")
+        value = client_metadata.get(LITE_METADATA_KEY)
         if isinstance(value, bool):
             return value
         return str(value or "").strip().lower() == "true"

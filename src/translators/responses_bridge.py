@@ -409,6 +409,9 @@ def translate_openai_chat_stream_payload_to_responses(
                 "object": "response",
                 "created_at": state["created"],
                 "status": "failed",
+                "model": state["response_model"],
+                "background": False,
+                "output": [],
                 "error": {
                     "message": error_payload.get("message") or "Upstream chat stream failed",
                     "type": error_payload.get("type") or "upstream_error",
@@ -422,35 +425,7 @@ def translate_openai_chat_stream_payload_to_responses(
 
     usage = payload.get("usage")
     if isinstance(usage, dict):
-        input_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-        output_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-        state["usage"] = {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "total_tokens": int(usage.get("total_tokens") or (input_tokens + output_tokens)),
-        }
-        prompt_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
-        if isinstance(prompt_details, dict):
-            cached_present, cached_tokens = _first_present_usage_int(prompt_details, "cached_tokens")
-            cache_creation_present, cache_creation_tokens = _first_present_usage_int(
-                prompt_details,
-                "cache_write_tokens",
-                "cache_creation_tokens",
-                "cache_creation_input_tokens",
-                "cached_creation_tokens",
-            )
-            if cached_present or cache_creation_present:
-                input_details: dict[str, Any] = {}
-                if cached_present:
-                    input_details["cached_tokens"] = cached_tokens
-                if cache_creation_present:
-                    input_details["cache_write_tokens"] = cache_creation_tokens
-                state["usage"]["input_tokens_details"] = input_details
-        completion_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details")
-        if isinstance(completion_details, dict) and int(completion_details.get("reasoning_tokens") or 0) > 0:
-            state["usage"]["output_tokens_details"] = {
-                "reasoning_tokens": int(completion_details.get("reasoning_tokens") or 0),
-            }
+        state["usage"] = _chat_usage_to_responses(usage)
 
     for choice in payload.get("choices") or []:
         if not isinstance(choice, dict):
@@ -613,6 +588,9 @@ def _ensure_stream_started(
                     "object": "response",
                     "created_at": created,
                     "status": "in_progress",
+                    "background": False,
+                    "error": None,
+                    "output": [],
                     "model": response_model,
                 },
             },
@@ -1223,36 +1201,7 @@ def convert_openai_chat_response_to_responses(
     if incomplete_reason:
         response["incomplete_details"] = {"reason": incomplete_reason}
     if isinstance(payload.get("usage"), dict):
-        usage = payload["usage"]
-        input_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-        output_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-        response["usage"] = {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "total_tokens": int(usage.get("total_tokens") or (input_tokens + output_tokens)),
-        }
-        prompt_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
-        if isinstance(prompt_details, dict):
-            cached_present, cached_tokens = _first_present_usage_int(prompt_details, "cached_tokens")
-            cache_creation_present, cache_creation_tokens = _first_present_usage_int(
-                prompt_details,
-                "cache_write_tokens",
-                "cache_creation_tokens",
-                "cache_creation_input_tokens",
-                "cached_creation_tokens",
-            )
-            if cached_present or cache_creation_present:
-                input_details: dict[str, Any] = {}
-                if cached_present:
-                    input_details["cached_tokens"] = cached_tokens
-                if cache_creation_present:
-                    input_details["cache_write_tokens"] = cache_creation_tokens
-                response["usage"]["input_tokens_details"] = input_details
-        completion_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details")
-        if isinstance(completion_details, dict) and int(completion_details.get("reasoning_tokens") or 0) > 0:
-            response["usage"]["output_tokens_details"] = {
-                "reasoning_tokens": int(completion_details.get("reasoning_tokens") or 0),
-            }
+        response["usage"] = _chat_usage_to_responses(payload["usage"])
     response.update(_extract_echo_fields(original_request))
     if finish_reason is not None:
         response["finish_reason"] = finish_reason
@@ -1263,6 +1212,36 @@ def _next_sequence(state: dict[str, Any]) -> int:
     sequence = int(state.get("seq") or 0) + 1
     state["seq"] = sequence
     return sequence
+
+
+def _chat_usage_to_responses(usage: dict[str, Any]) -> dict[str, Any]:
+    """为严格校验 Responses 的客户端补齐明细，保留上游的缓存写入和推理用量。"""
+    input_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    output_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    input_details = {"cached_tokens": 0}
+    prompt = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+    if isinstance(prompt, dict):
+        _, input_details["cached_tokens"] = _first_present_usage_int(prompt, "cached_tokens")
+        has_write, written = _first_present_usage_int(
+            prompt,
+            "cache_write_tokens",
+            "cache_creation_tokens",
+            "cache_creation_input_tokens",
+            "cached_creation_tokens",
+        )
+        if has_write:
+            input_details["cache_write_tokens"] = written
+    reasoning = 0
+    completion = usage.get("completion_tokens_details") or usage.get("output_tokens_details")
+    if isinstance(completion, dict):
+        _, reasoning = _first_present_usage_int(completion, "reasoning_tokens")
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": int(usage.get("total_tokens") or (input_tokens + output_tokens)),
+        "input_tokens_details": input_details,
+        "output_tokens_details": {"reasoning_tokens": reasoning},
+    }
 
 
 def _first_present_usage_int(payload: dict[str, Any], *keys: str) -> tuple[bool, int]:

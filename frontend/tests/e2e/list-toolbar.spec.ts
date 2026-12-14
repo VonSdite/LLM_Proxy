@@ -55,6 +55,11 @@ for (const width of [1920, 1440, 1024, 390, 320]) {
       if (item.path === '/oauth') {
         const actions = page.locator('.ui-list-toolbar-actions')
         await expect(actions.getByRole('button', { name: '模型目录', exact: true })).toBeVisible()
+        const network = actions.getByRole('button', { name: '网络管理', exact: true })
+        await expect(network).toBeVisible()
+        expect(await network.evaluate((el) => el.previousElementSibling?.textContent?.trim())).toBe(
+          '模型目录',
+        )
         await expect(page.getByRole('checkbox', { name: '选择当前筛选的账号' })).toBeVisible()
         await expect(page.locator('.ui-pagination')).toHaveCount(0)
       }

@@ -117,8 +117,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - `/model-mappings`：模型映射；开启模型映射功能后显示
 - `/api-keys`：下游 API Key、模型权限、累计 Token 配额与并发/分钟/每日请求限制；开启 API Key 功能后显示
 - `/agents`：本机与 SSH 机器上的 Claude、Codex、Opencode v1 / v2、Hermes 配置管理
-- `/oauth`：Codex OAuth 认证文件与模型管理，页面提供总开关与网络设置弹窗
-- `/settings`：系统、登录、日志和 OAuth 网络设置
+- `/oauth`：Codex OAuth 认证文件与模型管理，页面提供总开关与网络管理弹窗
+- `/settings`：系统、登录、日志与数据记录设置
 
 LLM 数据记录位于 `/settings` 的“LLM 数据记录”区域，默认关闭，目录仅接受服务器绝对路径。字段、协议表示、提示词去重、采集状态和存储边界见 [LLM 数据记录](llm-recording.md)。
 
@@ -208,6 +208,8 @@ SSH 默认使用“密码（可留空）”认证，密码留空时仅尝试免�
 | `POST /v1/messages` | Claude Messages 兼容接口 | `claude_chat` | Provider、Codex OAuth |
 | `GET /v1/models` | 返回当前已注册模型列表 | 不适用 | Provider、Codex OAuth |
 
+当 `/v1/responses` 使用 OpenAI Chat 上游时，`response.in_progress` 和 `response.failed` 事件的 `response` 对象包含 `output` 数组。流式和非流式响应在有 `usage` 时均提供 `input_tokens_details.cached_tokens` 与 `output_tokens_details.reasoning_tokens`，缺失的计数默认为 `0`。上游提供的缓存写入量保存在 `input_tokens_details.cache_write_tokens`。
+
 ### 模型命名规则
 
 常规 Provider 返回的模型 ID 形如：
@@ -234,9 +236,10 @@ OAuth 模型是一个例外：模型 ID 直接使用 OAuth 模型目录里的裸
 - `logging.path`：日志目录，默认 `logs`
 - `logging.level`：日志级别，例如 `INFO`、`DEBUG`
 - `logging.llm_request_debug_enabled`：是否把下游/上游请求与响应写入 `logs/llm_request_trace.log`；四个阶段的认证、API Key、Cookie、Token 请求头和响应头，以及当前所有 Auth Group 条目配置的自定义头，均忽略头名大小写并将完整值记录为 `[REDACTED]`。普通头与实际转发报文保留原值，URL 查询参数及正文仍可能包含敏感信息
-- `oauth.enabled`：是否允许 OAuth 模型参与新请求；管理页面与网络设置始终可用
+- `oauth.enabled`：是否允许 OAuth 模型参与新请求；管理页面与网络管理始终可用
 - `oauth.proxy`：OAuth 登录、Codex 配额查询和 OAuth 上游请求使用的代理地址，留空表示不使用代理
 - `oauth.verify_ssl`：OAuth 网络请求是否校验证书，默认 `false`
+- `oauth.responses_lite_compatibility_enabled`：将 Codex OAuth 的 Responses Lite 请求转换为标准 Responses，默认 `false`
 - `oauth.safe_desensitization_enabled`：是否对 OAuth 上游（Codex）请求启用安全脱敏，默认 `false`；效果与 Provider 的 `safe_desensitization_enabled` 一致
 
 内置服务支持在系统设置中热切换监听地址和端口，离开这组输入区域或按 Enter 自动保存。格式错误显示在对应字段下，无变化不提交。保存成功后弹窗展示新入口，确认后跳转；已有请求继续完成，登录会话保留。绑定失败时继续使用原监听。同端口地址冲突时可使用空闲端口切换。反向代理、容器端口映射和外部 WSGI 宿主的监听由部署方维护。
@@ -401,9 +404,9 @@ providers:
 
 OAuth 代理是独立于常规 Provider 的运行时能力。它不需要在 `providers[]` 中配置 API Key，而是通过 OAuth 登录生成本地认证文件，再把下游 OpenAI/Claude 兼容请求转换后转发到 Codex Responses 上游。管理页面提供 Codex 登录与配置。
 
-### 1. 开启 OAuth 管理入口
+### 1. 开启 OAuth 代理
 
-可以在 `/settings` 页面开启，也可以直接写入配置：
+在 `/oauth` 页面开启 OAuth，或直接写入配置。
 
 ```yaml
 oauth:
@@ -412,9 +415,18 @@ oauth:
   proxy: ""
   verify_ssl: false
   safe_desensitization_enabled: false
+  responses_lite_compatibility_enabled: false
 ```
 
-开启后，后台导航会显示 `/oauth` 页面。`proxy_mode` 支持 `direct`、`system`、`custom`；只有 `custom` 会读取 `proxy`，但 `custom` 下 `proxy` 为空时会按直连执行。这里的 `proxy` 是服务端访问 OAuth token、配额查询和 OAuth 上游模型接口时使用的出站代理，不是下游客户端访问本服务的入口代理。认证文件未提供 `proxy_url` 时，`proxy_mode` 和 `proxy` 决定 Codex 配额查询的网络出口；`verify_ssl` 继续控制 HTTPS 证书校验。自定义代理 URL 中的账号密码会由系统规范化转义。旧配置缺少 `proxy_mode` 时，启动加载会按是否存在 `proxy` 自动回写为 `custom` 或 `direct`。`safe_desensitization_enabled` 开启后，经 OAuth 上游发出的请求体会先替换为请求级占位符，响应返回前恢复；也可以在 `/settings` 的 OAuth 区域切换。脱敏边界与已知漏报、误伤场景见「功能介绍 - 7. 安全脱敏」。
+`proxy_mode` 支持 `direct`、`system`、`custom`；只有 `custom` 会读取 `proxy`，但 `custom` 下 `proxy` 为空时会按直连执行。这里的 `proxy` 是服务端访问 OAuth token、配额查询和 OAuth 上游模型接口时使用的出站代理，不是下游客户端访问本服务的入口代理。认证文件未提供 `proxy_url` 时，`proxy_mode` 和 `proxy` 决定 Codex 配额查询的网络出口；`verify_ssl` 继续控制 HTTPS 证书校验。自定义代理 URL 中的账号密码会由系统规范化转义。旧配置缺少 `proxy_mode` 时，启动加载会按是否存在 `proxy` 自动回写为 `custom` 或 `direct`。`safe_desensitization_enabled` 开启后，经 OAuth 上游发出的请求体会先替换为请求级占位符，响应返回前恢复；也可以在 `/oauth` 的「网络管理」中切换。脱敏边界与已知漏报、误伤场景见「功能介绍 - 7. 安全脱敏」。
+
+#### Responses Lite 兼容模式
+
+在 `/oauth` 页面点击「模型目录」右侧的「网络管理」，打开「Responses Lite 兼容模式」。OAuth 关闭时，「网络管理」位于总开关旁。开关自动保存，对后续请求生效。Codex 客户端可使用内置模型目录。默认关闭时保留 Lite 协议。
+
+开启后，路由到 Codex OAuth 的 `POST /v1/responses` Lite 请求使用标准 Responses 协议转发。代理将输入中的工具声明合并到顶层 `tools`，保留工具调用和结果历史。普通 Responses、`/v1/responses/compact`、其他 Provider 和 Claude OAuth 保持各自的处理方式。
+
+代理按当前 OAuth 默认图片模型补齐 `image_generation`，保留客户端指定的图片模型。已有 `image_gen.imagegen` 函数、Free 账号或名称以 `spark` 结尾的模型跳过自动注入。实际可用性取决于上游账号和模型权限。协议转换可能影响缓存命中率和 Token 用量。
 
 ### 2. 生成 OAuth 认证文件
 

@@ -285,7 +285,8 @@ decoder
 - `CodexProxyService`
   - 代理下游直接使用的 Codex 普通模型名
   - 使用 `data/oauth/codex/*.json` 中的 OAuth access token 请求 Codex backend
-  - 通过 HTTP Responses / SSE 处理原生 Codex 请求，透传轮次、窗口、线程和 Responses-Lite 请求头，上游认证头来自候选 OAuth 账号
+  - 通过 HTTP Responses / SSE 处理原生 Codex 请求，透传轮次、窗口和线程请求头，默认透传 Responses-Lite 请求头，上游认证头来自候选 OAuth 账号
+  - `oauth.responses_lite_compatibility_enabled` 默认关闭。开启时，普通 Responses 入口按请求头或客户端元数据识别 Lite 请求，在选择账号前调用 `src/translators/codex_responses_lite.py`，清理两处 Lite 标记及 `reasoning.context=all_turns`，将 `input` 中的 `additional_tools` 声明合并到顶层 `tools`。账号重试复用转换结果，按当前候选账号判断生图能力。压缩入口保留独立处理链路。
   - 会话标识优先采用 `prompt_cache_key`，其后采用 `Session-Id`、`Session_id`、`Thread-Id` 或 Claude metadata 中的 session；缺少标识时为当前请求生成 UUID，账号切换和认证重试复用同一标识
   - 上游 `prompt_cache_key`、`Session-Id` 和 `Session_id` 使用同一会话标识，`X-Codex-Routing-Hint` 采用最终上游模型和服务档位
   - `service_tier=fast` 规范化为 `priority`，同时支持 `ultrafast`；保留搜索来源 include 和 `stream_options.reasoning_summary_delivery`
@@ -386,6 +387,7 @@ decoder
   - 负责协议适配
   - 为 `openai_chat`、`openai_responses`、`claude_chat` 的 3×3 协议组合注册 9 个直接转换器
   - OpenAI Chat 与 OpenAI Responses 的请求、非流式响应和 SSE 事件直接互转，保留 custom tool、namespace、additional tools、推理历史和缓存零值字段
+  - Chat 上游转 Responses 时，流式与非流式响应共用用量转换，缺少缓存读取或推理计数时对应字段为零。流式开始、进行中和失败事件包含输出数组。
   - OpenAI Responses 与 Claude Messages 的请求、非流式响应和 SSE 事件直接互转，保留原生工具、推理、引用、媒体和缓存字段
   - 为原生响应聚合后的完整 source payload 提供 source-to-target response translation
   - 维护 OpenAI Chat `reasoning_effort`、OpenAI Responses `reasoning.effort` 与 Claude `thinking` 的请求语义映射
@@ -582,7 +584,7 @@ OAuth 模型是数据平面的例外路由：
 - `oauth.enabled`
   - 在 OAuth 页面即时保存，控制文本与图片模型是否参与数据面目录和新请求路由
   - 默认值为 `false`；已在途请求继续完成
-  - OAuth 管理入口与网络设置弹窗始终可用，关闭时页面下方认证列表置灰并禁止操作，后台额度刷新保持独立
+  - OAuth 管理入口与网络管理弹窗始终可用，关闭时页面下方认证列表置灰并禁止操作，后台额度刷新保持独立
 - `oauth.proxy_mode`
   - 保存后立即影响 OAuth 控制平面请求和 OAuth 数据面代理
   - 支持 `direct` / `system` / `custom`
@@ -1113,7 +1115,7 @@ Claude OAuth management API
 - Codex HTTP 400 或 429 响应中的 `error.type` 或顶层 `type` 为 `usage_limit_reached` 时进入套餐额度耗尽流程；普通 429、临时限流和缺少明确额度信号的响应保留上游错误、`Retry-After`，并按已有数据面流程尝试其他候选账号
 - 认证类错误会持久显示为认证失败并参与候选过滤；重新 OAuth 登录、token 刷新成功或后续真实请求成功后会清除该状态
 - OAuth 顶层导航项常驻，页面开关使用 `oauth.enabled` 控制数据面目录与新请求路由
-- token 交换、token 刷新与 OAuth 数据面代理使用 OAuth 网络设置弹窗维护的 `oauth.proxy_mode`、`oauth.proxy` 和 `oauth.verify_ssl`；Codex 配额查询在认证文件没有 `proxy_url` 时使用该网络设置
+- token 交换、token 刷新与 OAuth 数据面代理使用 OAuth 网络管理弹窗维护的 `oauth.proxy_mode`、`oauth.proxy` 和 `oauth.verify_ssl`；Codex 配额查询在认证文件没有 `proxy_url` 时使用该网络管理
 - Codex 额度相关默认值维护位置：
   - `src/services/codex_oauth_service.py`：`CODEX_QUOTA_AUTO_REFRESH_INTERVAL_SECONDS=3600`、`CODEX_QUOTA_AUTO_REFRESH_FILE_DELAY_SECONDS=10`、`CODEX_USAGE_ACTIVE_REFRESH_INTERVAL_SECONDS=600`、`CODEX_USAGE_ACTIVE_REFRESH_DELAY_SECONDS=60`
   - `frontend/src/features/oauth/quota.ts`：`OAUTH_SYNC_INTERVAL_MS=60000`、`MAX_TIMER_DELAY_MS=2**31-1`；远期重置卡过期时间按该单段上限分段等待
@@ -1696,10 +1698,13 @@ sequenceDiagram
 
     Client->>Controller: POST Chat / Responses / Messages model=gpt-5-codex
     Controller->>Controller: Provider 未命中后查 Codex 模型目录
-    Controller->>CodexOAuth: iter_auth_candidates_for_model()
+    Controller->>CodexProxy: proxy_request()
+    opt Responses Lite 请求且启用兼容模式
+        CodexProxy->>CodexProxy: 清理 Lite 标记和推理上下文参数，合并工具声明
+    end
+    CodexProxy->>CodexOAuth: iter_auth_candidates_for_model()
     CodexOAuth->>CodexOAuth: 过滤人工禁用/认证失败/额度禁用文件，并优先最近成功认证文件
     Note over CodexOAuth: 过期 token 刷新取得单账号锁后重读凭据，复用已更新的有效 token
-    Controller->>CodexProxy: proxy_request()
     CodexProxy->>CodexOAuth: prepare_auth_candidate_for_use()
     Note over CodexOAuth: 单账号准备锁覆盖一次准备；等待额度锁与网络时释放共享状态锁
     CodexProxy->>CodexProxy: 转换协议、规范化 schema 与标识、解码 Codex 思考载体

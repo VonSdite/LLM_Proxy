@@ -88,6 +88,7 @@ class SettingsService:
                 "proxy_mode": self._config_manager.get_oauth_proxy_mode(),
                 "proxy": self._config_manager.get_oauth_proxy() or "",
                 "verify_ssl": self._config_manager.is_oauth_verify_ssl_enabled(),
+                "responses_lite_compatibility_enabled": self._config_manager.is_oauth_responses_lite_compatibility_enabled(),
                 "safe_desensitization_enabled": self._config_manager.is_oauth_safe_desensitization_enabled(),
             },
             "api_keys": {
@@ -257,15 +258,7 @@ class SettingsService:
             "settings": self.get_system_settings(),
         }
 
-    @synchronized("_config_manager.write_lock")
-    def update_oauth_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(payload, dict):
-            raise ValueError("Request payload must be an object")
-
-        oauth_payload = payload.get("oauth")
-        if not isinstance(oauth_payload, dict):
-            raise ValueError("Config field 'oauth' must be an object")
-
+    def _parse_oauth_settings(self, oauth_payload: dict[str, Any]) -> dict[str, Any]:
         enabled = parse_optional_bool(
             oauth_payload.get("enabled"),
             default=self._config_manager.is_oauth_enabled(),
@@ -291,13 +284,30 @@ class SettingsService:
         if safe_desensitization is None:
             raise ValueError("OAuth safe desensitization flag is required")
 
+        return {
+            "enabled": enabled,
+            "proxy_mode": proxy_mode,
+            "proxy": proxy,
+            "verify_ssl": verify_ssl,
+            "safe_desensitization_enabled": safe_desensitization,
+            "responses_lite_compatibility_enabled": parse_optional_bool(
+                oauth_payload.get("responses_lite_compatibility_enabled"),
+                default=self._config_manager.is_oauth_responses_lite_compatibility_enabled(),
+            ),
+        }
+
+    @synchronized("_config_manager.write_lock")
+    def update_oauth_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Request payload must be an object")
+
+        oauth_payload = payload.get("oauth")
+        if not isinstance(oauth_payload, dict):
+            raise ValueError("Config field 'oauth' must be an object")
+
+        oauth_values = self._parse_oauth_settings(oauth_payload)
         config = self._config_manager.get_raw_config()
-        oauth_config = self._ensure_mapping(config, "oauth")
-        oauth_config["enabled"] = enabled
-        oauth_config["proxy_mode"] = proxy_mode
-        oauth_config["proxy"] = proxy
-        oauth_config["verify_ssl"] = verify_ssl
-        oauth_config["safe_desensitization_enabled"] = safe_desensitization
+        self._ensure_mapping(config, "oauth").update(oauth_values)
 
         self._config_manager.write_raw_config(config)
         return {
@@ -396,36 +406,12 @@ class SettingsService:
             )
             client_ip_values = (real_ip_enabled, real_ip_header)
 
-        oauth_values: tuple[bool, str, str, bool, bool] | None = None
+        oauth_values: dict[str, Any] | None = None
         if "oauth" in payload:
             oauth_payload = payload.get("oauth")
             if not isinstance(oauth_payload, dict):
                 raise ValueError("Config field 'oauth' must be an object")
-            enabled = parse_optional_bool(
-                oauth_payload.get("enabled"),
-                default=self._config_manager.is_oauth_enabled(),
-            )
-            if enabled is None:
-                raise ValueError("OAuth enabled flag is required")
-            proxy_mode = self._parse_oauth_proxy_mode(
-                oauth_payload.get("proxy_mode"),
-                oauth_payload.get("proxy"),
-            )
-            proxy = self._parse_oauth_proxy(
-                oauth_payload.get("proxy"),
-                proxy_mode=proxy_mode,
-                required=False,
-            )
-            verify_ssl = parse_optional_bool(oauth_payload.get("verify_ssl"))
-            if verify_ssl is None:
-                raise ValueError("OAuth SSL verify flag is required")
-            safe_desensitization = parse_optional_bool(
-                oauth_payload.get("safe_desensitization_enabled"),
-                default=self._config_manager.is_oauth_safe_desensitization_enabled(),
-            )
-            if safe_desensitization is None:
-                raise ValueError("OAuth safe desensitization flag is required")
-            oauth_values = (enabled, proxy_mode, proxy, verify_ssl, safe_desensitization)
+            oauth_values = self._parse_oauth_settings(oauth_payload)
 
         api_key_values: tuple[bool] | None = None
         if "api_keys" in payload:
@@ -470,12 +456,7 @@ class SettingsService:
             client_ip_config["real_ip_header"] = client_ip_values[1]
 
         if oauth_values is not None:
-            oauth_config = self._ensure_mapping(config, "oauth")
-            oauth_config["enabled"] = oauth_values[0]
-            oauth_config["proxy_mode"] = oauth_values[1]
-            oauth_config["proxy"] = oauth_values[2]
-            oauth_config["verify_ssl"] = oauth_values[3]
-            oauth_config["safe_desensitization_enabled"] = oauth_values[4]
+            self._ensure_mapping(config, "oauth").update(oauth_values)
 
         if api_key_values is not None:
             api_keys_config = self._ensure_mapping(config, "api_keys")

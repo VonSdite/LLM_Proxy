@@ -55,6 +55,9 @@ class FakeConfigManager:
     def __init__(self, *, oauth_safe_desensitization_enabled: bool = False) -> None:
         self.oauth_safe_desensitization_enabled = oauth_safe_desensitization_enabled
 
+    def is_oauth_responses_lite_compatibility_enabled(self) -> bool:
+        return False
+
     def get_oauth_proxy(self) -> None:
         return None
 
@@ -1136,6 +1139,65 @@ class CodexProxyServiceTests(unittest.TestCase):
                 self.assertEqual(native_tools, captured["json"]["tools"])
                 self.assertEqual(client_metadata, captured["json"]["client_metadata"])
                 self.assertNotIn("instructions", captured["json"])
+
+    def test_lite_compatibility_converts_tools_and_keeps_history(self) -> None:
+        header = "x-openai-internal-codex-responses-lite"
+        key = "ws_request_header_x_openai_internal_codex_responses_lite"
+        namespace = {"type": "namespace", "name": "functions", "tools": [{"type": "custom", "name": "exec"}]}
+        history = [
+            {"type": "custom_tool_call", "call_id": "call_1", "name": "exec", "input": "text(1)"},
+            {"type": "custom_tool_call_output", "call_id": "call_1", "output": "1"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            write_auth_file(root, "codex-lite.json", "access-lite", mtime=2000)
+            ctx = build_context(root)
+            oauth = CodexOAuthService(ctx)
+            oauth.add_model("gpt-6.3-astra")
+            oauth.set_default_image_model("gpt-image-2.6-flare")
+            service = CodexProxyService(ctx, oauth)
+            for headers, metadata in [({header: "true"}, {}), ({}, {key: True}), ({header: "true"}, {key: "true"})]:
+                with self.subTest(headers=headers, metadata=metadata):
+                    payload = {
+                        "model": "gpt-6.3-astra",
+                        "client_metadata": {**metadata, "keep": "value"},
+                        "reasoning": {"context": "all_turns", "effort": "medium"},
+                        "tools": [
+                            {"type": "function", "name": "demo", "parameters": {"type": "object", "properties": {}}}
+                        ],
+                        "input": [
+                            {"type": "additional_tools", "tools": [namespace]},
+                            *history,
+                            {"type": "additional_tools", "tools": [namespace]},
+                        ],
+                    }
+                    original = json.dumps(payload)
+                    upstream = FakeHTTPResponse(
+                        status_code=200,
+                        chunks=[b'data: {"type":"response.completed","response":{"id":"resp_lite","output":[]}}\n\n'],
+                    )
+                    with (
+                        patch.object(
+                            ctx.config_manager, "is_oauth_responses_lite_compatibility_enabled", return_value=True
+                        ),
+                        patch("src.services.codex_proxy_service.requests.post", return_value=upstream) as post,
+                    ):
+                        _, status, failure = service.proxy_request(
+                            payload, headers, resolved_target_format="openai_responses"
+                        )
+                    self.assertIsNone(failure)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(json.dumps(payload), original)
+                    self.assertNotIn(header, {k.lower() for k in post.call_args.kwargs["headers"]})
+                    body = post.call_args.kwargs["json"]
+                    self.assertEqual(body["client_metadata"], {"keep": "value"})
+                    self.assertEqual(body["reasoning"], {"effort": "medium"})
+                    self.assertEqual(body["input"], history)
+                    self.assertEqual(
+                        [tool["type"] for tool in body["tools"]], ["function", "namespace", "image_generation"]
+                    )
+                    self.assertEqual(body["tools"][1], namespace)
+                    self.assertEqual(body["tools"][2]["model"], "gpt-image-2.6-flare")
 
     def test_image_generation_request_uses_codex_tool_and_returns_images_response(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

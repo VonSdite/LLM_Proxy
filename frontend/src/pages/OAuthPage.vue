@@ -25,6 +25,7 @@ import {
   UiTooltip,
 } from '@/components/ui'
 const featureAvailable = ref(false)
+const networkOpen = ref(false)
 const workspace = useOAuthFiles()
 const keyword = ref('')
 const filter = ref<FileFilter>('available')
@@ -139,7 +140,11 @@ function exportFiltered() {
         </UiHelpPopover>
       </template>
       <template #controls>
-        <FeatureSettings group="oauth" @availability="featureAvailable = $event" />
+        <FeatureSettings
+          v-model:network-open="networkOpen"
+          group="oauth"
+          @availability="featureAvailable = $event"
+        />
       </template>
     </UiPageHeader>
     <UiDisabledRegion :disabled="!featureAvailable">
@@ -166,6 +171,9 @@ function exportFiltered() {
             添加账号
           </UiButton>
           <UiButton @click="catalogOpen = true">模型目录</UiButton>
+          <UiButton v-if="featureAvailable" aria-haspopup="dialog" @click="networkOpen = true">
+            网络管理
+          </UiButton>
           <UiSegmented v-model="filter" :items="filters" label="认证文件状态" />
           <UiButton icon="import" :disabled="workspace.blocked.value" @click="fileInput?.click()">
             导入
