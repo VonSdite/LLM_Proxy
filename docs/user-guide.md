@@ -230,6 +230,7 @@ OAuth 模型是一个例外：模型 ID 直接使用 OAuth 模型目录里的裸
 
 - `server.host`：监听地址，默认 `127.0.0.1`
 - `server.port`：监听端口，默认 `8080`
+- [`proxy_limits`](#模型请求的并发与超时) 控制内置服务的模型请求并发、时限与流式事件大小
 - `chat.whitelist_enabled`：是否启用聊天白名单
 - `admin.username` / `admin.password`：配置后开启后台登录功能，用于提升后台访问安全性；不配置则后台无需登录
 - `auth_groups`：凭据池配置
@@ -244,6 +245,32 @@ OAuth 模型是一个例外：模型 ID 直接使用 OAuth 模型目录里的裸
 - `oauth.safe_desensitization_enabled`：是否对 OAuth 上游（Codex）请求启用安全脱敏，默认 `false`；效果与 Provider 的 `safe_desensitization_enabled` 一致
 
 内置服务支持在系统设置中热切换监听地址和端口，离开这组输入区域或按 Enter 自动保存。格式错误显示在对应字段下，无变化不提交。保存成功后弹窗展示新入口，确认后跳转；已有请求继续完成，登录会话保留。绑定失败时继续使用原监听。同端口地址冲突时可使用空闲端口切换。反向代理、容器端口映射和外部 WSGI 宿主的监听由部署方维护。
+
+### 模型请求的并发与超时
+
+内置 gevent 服务在进入 Flask 前为每个模型请求分配一个名额。Chat Completions、Responses、Responses compact、Messages、图片生成和图片编辑共享进程内上限。名额覆盖请求体读取、上游尝试和响应传输，监听地址热切换期间仍共用同一上限。管理页面、管理 API、`GET /v1/models` 和 CORS 预检不占用名额。
+
+在配置文件顶层填写 `proxy_limits`。各字段只接受正整数，省略时使用下表默认值，修改后重启生效。外部 WSGI 宿主自行管理并发和请求时限。
+
+| 字段 | 默认值 | 作用 |
+| --- | ---: | --- |
+| `max_concurrency` | 128 | 同时处理的模型请求数。达到上限后立即拒绝新请求 |
+| `first_response_timeout_seconds` | 300 | 下游开启流式时，从请求解析与鉴权完成、开始上游处理，到准备写出首个非空响应块的最长秒数。上游注释心跳不延长时限 |
+| `total_timeout_seconds` | 1800 | 从准入起的总秒数，包含请求体读取、重试、退避、目标切换和流式传输 |
+| `max_stream_event_bytes` | 16777216 | 单条上游 SSE 事件或 NDJSON 行的字节上限，默认 16 MiB，分隔符不计入大小 |
+
+Provider 的 `timeout_seconds` 控制连接和单次读取等待。请求级时限跨上游尝试累计，在 gevent 协作等待点生效。客户端断开后代理会结束正在等待的上游调用。请求体读取结束后，客户端单独关闭 TCP 写端也会被识别为断开。并发名额归还和统计提交等收尾操作完成后再交付中断。上游发出 `[DONE]`、`message_stop` 或 `response.completed` 等终止事件后，代理即可结束读取。仅有 `finish_reason` 时仍会读取后续用量。
+
+| 现象 | 处理方式 |
+| --- | --- |
+| HTTP 503，`proxy_overloaded` | 代理未发起上游调用。客户端应降低并发，按 `Retry-After: 1` 至少等待一秒并分散重试。API Key 和 Auth Group 各自的限额仍单独生效 |
+| HTTP 504，`proxy_first_response_timeout` 或 `proxy_total_timeout` | 分别检查首块等待时间和请求总耗时，长时间推理可按需调高相应时限 |
+| HTTP 502，`stream_event_too_large` | 检查上游是否缺少事件分隔符，或单条事件是否包含大段图片数据 |
+| 已收到部分流式响应 | HTTP 状态已提交。超时或事件超限时通过当前协议报告错误，无法继续写入时关闭连接 |
+
+代理时限、客户端断开和单条事件超限会结束当前请求，保留已获得的用量。此类中断不会切换 OAuth 账号或映射目标，也不会触发账号故障或映射冷却。上游自身返回的错误仍按账号和模型映射的故障切换规则处理。
+
+内置服务使用应用的异步访问日志，WSGI 层关闭逐请求的终端输出。排查拥塞时可在 `logs/app.log` 查找 `Proxy capacity reached` 和 `Event loop stalled`。前者在有拒绝请求的采样周期内汇总并发上限与被拒数量，默认每秒采样一次。后者在事件循环恢复后记录至少一秒的调度延迟、活动模型请求数、连接数和线程池负载。实际日志目录由 `logging.path` 决定。
 
 ### `providers[]` 字段说明
 
@@ -764,6 +791,8 @@ providers:
 - 流式响应提交后不产生新的 Provider 尝试，该阶段的失败不会进入下一轮 `HookContext`
 
 ### 7. 安全脱敏
+
+内置服务对 Provider、Codex OAuth 和 Claude OAuth 共用一个请求体脱敏扫描名额。请求在协程中等待扫描，扫描由原生线程执行。不同请求的占位符映射各自独立，扫描完成后即可并发调用上游。
 
 开启后，代理会在请求发往上游前把请求体中的敏感内容替换为请求级占位符（形如 `__LLM_PROXY_REDACTED_SECRET_0001_<随机串>__`），上游响应回到下游前再按占位符逐字精确恢复；上游全程只看到占位符。三个开关任一生效即对该请求启用：
 

@@ -22,7 +22,7 @@
 <a href="https://github.com/VonSdite/LLM_Proxy/network/members">
   <img alt="GitHub Forks" src="https://img.shields.io/github/forks/VonSdite/LLM_Proxy?style=flat-square&logo=github">
 </a>
-<img alt="Version" src="https://img.shields.io/badge/version-3.0.10-2f80ed?style=flat-square">
+<img alt="Version" src="https://img.shields.io/badge/version-3.1.0-2f80ed?style=flat-square">
 <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white">
 <img alt="Vue 3" src="https://img.shields.io/badge/Vue-3-42b883?style=flat-square&logo=vuedotjs&logoColor=white">
 
@@ -95,6 +95,8 @@ providers:
 ```
 
 启动前替换管理密码和上游 API Key。更多 Provider、Auth Group、OAuth 与功能开关见 [配置样例](config.sample.yaml) 和 [完整使用手册](docs/user-guide.md)。
+
+内置服务默认最多同时处理 128 个模型请求。超过上限时返回 HTTP 503 和 `Retry-After`，管理页面和模型列表不占用此额度。并发、超时与流式事件大小可通过 [`proxy_limits`](docs/user-guide.md#模型请求的并发与超时) 设置。
 
 ### 3. 启动服务
 

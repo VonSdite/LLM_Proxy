@@ -2,10 +2,11 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.services.outbound_privacy import PLACEHOLDER_RE, OutboundPrivacyService
+from src.services.outbound_privacy import PLACEHOLDER_RE, OutboundPrivacyContext, OutboundPrivacyService
 
 # 伪装成真实密钥格式的测试夹具在源码里拆开拼接，避免触发密钥扫描的推送拦截。
 AWS_EXAMPLE_ACCESS_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
@@ -19,11 +20,53 @@ NPM_TOKEN = "npm_" + "AbCdEfGhIjKlMnOpQrStUvWxYz123456789"
 TELEGRAM_BOT_TOKEN = "110201543:AA" + "HdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
 SENDGRID_KEY = "SG." + "aBcDeFgHiJkLmNoPqRsTu" + ".vWyXzYxWvUtSrQpOnMlKjIgHgFeDcBaZyXwVuTsRqPoNmLkJiHg"
 SLACK_WEBHOOK_URL = "https://hooks.slack.com/services/" + "T12345678/B12345678/AbCdEfGhIjKlMnOpQrStUvWxYz012345"
-DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/" + "123456789012345678/aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789AbCdEfGhIjKlMnOp"
+DISCORD_WEBHOOK_URL = (
+    "https://discord.com/api/webhooks/" + "123456789012345678/aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789AbCdEfGhIjKlMnOp"
+)
 FIELD_TEST_WEBHOOK_URL = "https://hooks.slack.com/services/" + "T1/B1/verysecrettoken1234567890"
 
 
 class OutboundPrivacyServiceTests(unittest.TestCase):
+    def test_long_dotted_text_preserves_url_and_email_boundaries(self):
+        message = (
+            "build-id: "
+            + "foo-bar." * 6000
+            + " contact first.user+tag@example.com and .user@example.org "
+            + "2postgres://name:pass:word@example.com:5432 db://user@example.com:80"
+        )
+        result = OutboundPrivacyService().sanitize_request_body({"input": message})
+        text = result.body["input"]
+        self.assertNotIn("first.user", text)
+        self.assertNotIn("user@example.org", text)
+        self.assertNotIn("name:pass:word", text)
+        self.assertIn("2postgres://", text)
+        self.assertEqual(message, result.context.restore_text(text))
+
+    def test_phone_like_nonce_does_not_split_a_placeholder(self):
+        text = "contact person@example.com"
+        with patch(
+            "src.services.outbound_privacy.secrets.token_hex",
+            side_effect=("13512345678a", "a13333333333", "12345efabcde"),
+        ):
+            result = OutboundPrivacyService().sanitize_request_body({"input": text})
+        value = result.body["input"].removeprefix("contact ")
+        self.assertIsNotNone(PLACEHOLDER_RE.fullmatch(value))
+        self.assertEqual(1, result.context.replacement_count)
+        for split in range(1, len(value)):
+            part, pending = result.context.restore_stream_text_fragment(value[:split])
+            rest, tail = result.context.restore_stream_text_fragment(pending + value[split:])
+            self.assertEqual(("person@example.com", ""), (part + rest, tail))
+
+    def test_long_placeholder_sequence_and_malformed_stream_prefix(self):
+        context = OutboundPrivacyContext()
+        first = context.placeholder_for("item0", "url_credentials")
+        for i in range(1, 10000):
+            last = context.placeholder_for(f"item{i}", "url_credentials")
+        self.assertEqual("item0item9999", context.restore_text(first + last))
+        invalid = "__LLM_PROXY_REDACTED_" + "x" * 200
+        self.assertEqual((invalid, last[:14]), context.restore_stream_text_fragment(invalid + last[:14]))
+        self.assertEqual(("item9999", ""), context.restore_stream_text_fragment(last))
+
     def test_sanitizes_common_sensitive_values_and_restores_response_payload(self) -> None:
         service = OutboundPrivacyService()
         original_text = (
@@ -343,8 +386,7 @@ class OutboundPrivacyServiceTests(unittest.TestCase):
     def test_sanitizes_chinese_pii_numbers(self) -> None:
         service = OutboundPrivacyService()
         original_text = (
-            "手机号 13812345678，备用 +86 139-1234-5678，"
-            "身份证号：110101199003078915，银行卡号：6222021234567890128"
+            "手机号 13812345678，备用 +86 139-1234-5678，身份证号：110101199003078915，银行卡号：6222021234567890128"
         )
 
         result = service.sanitize_request_body({"messages": [{"role": "user", "content": original_text}]})
@@ -399,7 +441,7 @@ class OutboundPrivacyServiceTests(unittest.TestCase):
         self.assertNotIn("P@ssw0rd9", content)
         self.assertNotIn("admin:P@ssw0rd9@", content)
         self.assertEqual(original_text, result.context.restore_text(content))
-        self.assertEqual(original_text, result.context.restore_text(f"echo {content}")[len("echo "):])
+        self.assertEqual(original_text, result.context.restore_text(f"echo {content}")[len("echo ") :])
 
     def test_sanitize_request_headers_strips_client_credentials(self) -> None:
         service = OutboundPrivacyService()

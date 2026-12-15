@@ -15,6 +15,7 @@ from typing import Any
 from gevent.lock import RLock
 
 from ..application.app_context import AppContext
+from ..proxy_core.limits import protect_proxy_cleanup
 from ..repositories import ApiKeyRepository
 from ..utils.concurrency import synchronized
 from ..utils.local_time import normalize_local_datetime_text, now_local_datetime
@@ -95,7 +96,7 @@ class ApiKeyService:
 
         def release() -> None:
             nonlocal released
-            with self._request_lock:
+            with protect_proxy_cleanup(), self._request_lock:
                 if released:
                     return
                 released = True

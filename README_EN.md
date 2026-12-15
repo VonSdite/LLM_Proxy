@@ -22,7 +22,7 @@
 <a href="https://github.com/VonSdite/LLM_Proxy/network/members">
   <img alt="GitHub Forks" src="https://img.shields.io/github/forks/VonSdite/LLM_Proxy?style=flat-square&logo=github">
 </a>
-<img alt="Version" src="https://img.shields.io/badge/version-3.0.10-2f80ed?style=flat-square">
+<img alt="Version" src="https://img.shields.io/badge/version-3.1.0-2f80ed?style=flat-square">
 <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white">
 <img alt="Vue 3" src="https://img.shields.io/badge/Vue-3-42b883?style=flat-square&logo=vuedotjs&logoColor=white">
 
@@ -95,6 +95,8 @@ providers:
 ```
 
 Replace the admin password and upstream API key before starting. See the [sample configuration](config.sample.yaml) and [full user guide](docs/user-guide.md) for Providers, Auth Groups, OAuth, and feature switches.
+
+The built-in server handles up to 128 concurrent model requests by default. Excess requests receive HTTP 503 with `Retry-After`. Admin pages and model listings use no model slots. Configure concurrency, timeouts, and stream event size in [`proxy_limits`](docs/user-guide.md#模型请求的并发与超时).
 
 ### 3. Start the service
 

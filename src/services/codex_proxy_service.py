@@ -19,12 +19,13 @@ from flask import Response
 from ..application.app_context import AppContext
 from ..proxy_core import (
     DownstreamChunk,
-    decode_stream_events,
     encode_downstream_chunk,
     encode_downstream_response_body,
     is_terminal_chunk,
     should_emit_terminal_chunk,
 )
+from ..proxy_core.limits import ProxyInterrupted
+from ..proxy_core.stream_frames import StreamEventTooLarge
 from ..proxy_core.usage import public_usage_meta
 from ..translators.codex_compat import CodexRequestCompatibility, CodexResponseAdapter
 from ..translators.codex_images import (
@@ -54,7 +55,7 @@ from .openai_model_pricing import estimate_openai_request_cost_usd
 from .outbound_privacy import OutboundPrivacyContext, OutboundPrivacyService
 from .proxy_response_builder import ProxyResponseBuilder, StreamPrivacyRestorer
 from .proxy_service import ProxyErrorInfo
-from .upstream_observation import observe_response
+from .upstream_observation import iter_upstream_events, observe_response
 
 CODEX_BACKEND_BASE_URL = "https://chatgpt.com/backend-api/codex"
 CODEX_BACKEND_RESPONSES_URL = f"{CODEX_BACKEND_BASE_URL}/responses"
@@ -1557,7 +1558,7 @@ class CodexProxyService:
                     yield encoded_chunk
 
             try:
-                for event in decode_stream_events(response.iter_content(chunk_size=None), "sse_json"):
+                for event in iter_upstream_events(response, "sse_json"):
                     if event.kind == "json" and isinstance(event.payload, dict):
                         ProxyResponseBuilder._update_meta_from_payload(
                             meta,
@@ -1600,7 +1601,8 @@ class CodexProxyService:
                                 if terminal_chunk:
                                     terminal_sent = True
                                 yield encoded
-            except GeneratorExit:
+            except (GeneratorExit, ProxyInterrupted, StreamEventTooLarge):
+                # 本地中断不计入 OAuth 认证失败，已提交的流仍需结算已知用量。
                 downstream_cancelled = True
                 raise
             except (requests.exceptions.RequestException, OSError) as exc:
@@ -1701,10 +1703,13 @@ class CodexProxyService:
                     and (downstream_cancelled or transport_failed or processing_failed or failed_payload is not None)
                 )
                 if on_complete is not None and should_record_completion:
+                    completion_meta = public_usage_meta(meta)
+                    if downstream_cancelled and not completed:
+                        completion_meta["stream_interrupted"] = True
                     try:
                         on_complete(
                             self._build_auth_usage_meta(
-                                public_usage_meta(meta),
+                                completion_meta,
                                 model_name=model_name,
                                 auth_file_name=auth_file_name,
                                 auth_account_id=auth_account_id,
@@ -1742,7 +1747,7 @@ class CodexProxyService:
         try:
             completed_payload: dict[str, Any] | None = None
             failed_payload: dict[str, Any] | None = None
-            for event in decode_stream_events(response.iter_content(chunk_size=None), "sse_json"):
+            for event in iter_upstream_events(response, "sse_json"):
                 if event.kind != "json" or not isinstance(event.payload, dict):
                     continue
                 payload = translator.observe(event.payload)

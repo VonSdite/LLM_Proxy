@@ -30,6 +30,7 @@ from ..presentation import (
     WebController,
     create_flask_app,
 )
+from ..proxy_core.limits import ProxyLimits
 from ..repositories import (
     ApiKeyRepository,
     AuthGroupRepository,
@@ -74,8 +75,9 @@ class Application:
         self._root_path = Path(__file__).resolve().parents[2]
 
         self._setup_config()
+        limits = ProxyLimits.from_mapping(self._config_manager.get("proxy_limits", {}))
         self._setup_logging()
-        self._listener_runtime = ListenerRuntime(self._flask_app, self._logger)
+        self._listener_runtime = ListenerRuntime(self._flask_app, self._logger, limits)
         self._setup_context()
         self._setup_repositories()
         self._setup_provider_manager()

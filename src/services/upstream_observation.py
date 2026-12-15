@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import codecs
 import json
 from contextvars import ContextVar
 from dataclasses import replace
 
 import requests
 
+from ..external.stream_probe import iter_stream_bytes
+from ..proxy_core.decoders import decode_stream_events
+from ..proxy_core.limits import ProxyInterrupted
+from ..proxy_core.stream_frames import OBSERVATION_LIMIT, StreamEventTooLarge, StreamFrames
 from .proxy_transport_gateway import ProxyTransportGateway
 
 attempt_recorder = ContextVar("upstream_attempt_recorder", default=None)
@@ -37,8 +40,7 @@ class ObservedResponse:
         self.stream_format = stream_format
         self.done = False
         self.model = None
-        self.buffer = ""
-        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.frames = StreamFrames(ndjson=stream_format == "ndjson", max_bytes=OBSERVATION_LIMIT, observe=True)
         if response.status_code >= 400:
             self.finish("error")
         elif response.status_code >= 300:
@@ -62,7 +64,7 @@ class ObservedResponse:
             }
         )
 
-    def payload(self, payload):
+    def payload(self, payload, event_name=None):
         if not isinstance(payload, dict):
             return
         nested = payload.get("response") or payload.get("message") or {}
@@ -71,7 +73,7 @@ class ObservedResponse:
         model = payload.get("model") or nested.get("model")
         if isinstance(model, str):
             self.model = model
-        kind = payload.get("type")
+        kind = payload.get("type") or event_name
         if (
             payload.get("error")
             or nested.get("error")
@@ -80,7 +82,7 @@ class ObservedResponse:
             or payload.get("status") == "failed"
         ):
             self.finish("error")
-        elif kind == "response.cancelled":
+        elif kind in {"response.cancelled", "response.canceled"}:
             self.finish("cancelled")
         elif kind in {"response.completed", "response.done", "response.incomplete", "message_stop"}:
             self.finish("success")
@@ -104,28 +106,39 @@ class ObservedResponse:
     def feed(self, chunk):
         if self.done or self.stream_format == "raw_text":
             return
-        self.buffer += self.decoder.decode(chunk) if isinstance(chunk, bytes) else chunk
-        self.buffer = self.buffer.replace("\r\n", "\n")
-        separator = "\n" if self.stream_format == "ndjson" else "\n\n"
-        while separator in self.buffer:
-            event, self.buffer = self.buffer.split(separator, 1)
+        for event in self.frames.feed(chunk):
             self.event(event)
-        if len(self.buffer) > 1_048_576:
-            self.buffer = ""
+            if self.done:
+                return
 
     def end_stream(self):
-        if self.buffer.strip():
-            self.event(self.buffer)
-        self.buffer = ""
+        tail = self.frames.finish()
+        if tail.strip():
+            self.event(tail)
         # 纯文本以正常 EOF 为终点；事件流需要协议终止事件。
         self.finish("success" if self.stream_format == "raw_text" else "exception")
 
     def iter_content(self, *args, **kwargs):
-        try:
-            for chunk in self.response.iter_content(*args, **kwargs):
+        def observed_chunks():
+            chunks = (
+                iter_stream_bytes(self.response)
+                if self.stream and not args and kwargs in ({}, {"chunk_size": None})
+                else self.response.iter_content(*args, **kwargs)
+            )
+            for chunk in chunks:
                 self.feed(chunk)
                 yield chunk
-        except (requests.exceptions.RequestException, OSError):
+
+        return self.track_stream(observed_chunks())
+
+    def track_stream(self, items):
+        """统一处理原始字节流和已解码事件流的结束与异常。"""
+        try:
+            yield from items
+        except ProxyInterrupted as exc:
+            self.finish("cancelled" if exc.cancelled else "exception")
+            raise
+        except (requests.exceptions.RequestException, OSError, StreamEventTooLarge):
             self.finish("exception")
             raise
         else:
@@ -135,6 +148,9 @@ class ObservedResponse:
     def content(self):
         try:
             value = self.response.content
+        except ProxyInterrupted as exc:
+            self.finish("cancelled" if exc.cancelled else "exception")
+            raise
         except (requests.exceptions.RequestException, OSError):
             self.finish("exception")
             raise
@@ -159,6 +175,9 @@ class ObservedResponse:
     def json(self, **kwargs):
         try:
             payload = self.response.json(**kwargs)
+        except ProxyInterrupted as exc:
+            self.finish("cancelled" if exc.cancelled else "exception")
+            raise
         except (requests.exceptions.RequestException, OSError, ValueError):
             self.finish("exception")
             raise
@@ -174,20 +193,45 @@ class ObservedResponse:
             self.finish("cancelled")
 
 
+def iter_upstream_events(response, stream_format, on_chunk=None):
+    """转发与统计复用同一次解码，保留大型终止事件中的状态和模型名。"""
+    observer = response if isinstance(response, ObservedResponse) else None
+    raw = observer.response if observer is not None else response
+
+    def chunks():
+        for chunk in iter_stream_bytes(raw):
+            if chunk and on_chunk is not None:
+                on_chunk(chunk)
+            yield chunk
+
+    def events():
+        for event in decode_stream_events(chunks(), stream_format):
+            if observer is not None and not observer.done:
+                if event.kind == "done":
+                    observer.finish("success")
+                elif event.kind == "json":
+                    observer.payload(event.payload, event.event)
+                elif stream_format == "sse_text":
+                    observer.event(event.raw)
+            yield event
+
+    return observer.track_stream(events()) if observer is not None else events()
+
+
 def _open(call, target_model, *, opened, actual_model=None, upstream_protocol=None):
     record = attempt_recorder.get()
     if record is None:
         return call()
     try:
         result = call()
-    except (requests.exceptions.RequestException, OSError):
+    except (requests.exceptions.RequestException, OSError, ProxyInterrupted) as exc:
         record(
             {
                 "target_model_id": target_model,
                 "actual_request_model": actual_model,
                 "upstream_protocol": upstream_protocol,
                 "response_model": None,
-                "outcome": "exception",
+                "outcome": "cancelled" if isinstance(exc, ProxyInterrupted) and exc.cancelled else "exception",
                 "http_status": None,
             }
         )

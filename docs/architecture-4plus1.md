@@ -80,6 +80,7 @@ flowchart LR
 
 ```text
 downstream request
+  -> built-in listener: shared ProxyGate for model POST requests (503 when full)
   -> data-plane CORS preflight / response headers
   -> controller
   -> model mapping / provider / OAuth route lookup
@@ -105,6 +106,7 @@ downstream request
   -> response outcome finalization
   -> cooperative wait for native-thread request-log transaction commit
   -> nonblocking LLM record queue submission when enabled
+  -> close response and release listener slot
 ```
 
 `RequestObservation` 同时维持原有请求统计和可选 LLM 数据记录。统计职责与记录存储分离；`actual_request_model` 与 `upstream_protocol` 只传递给记录采集，不进入既有统计字段。图片生成、图片编辑与 Responses compact 不创建采集上下文。
@@ -366,6 +368,10 @@ decoder
   - 维护 `server`、`admin`、`oauth`、`api_keys`、`model_mapping`、`logging` 与 `llm_recording`
   - 在配置写锁内协调监听预绑定、配置落盘与监听启用，启用失败时回写原配置
   - 在原生 I/O 线程校验 LLM 记录目录可创建、可写；目录仅接受绝对路径，校验通过后才保存配置
+- `ProxyGate` 与 `RequestGuard`
+  - 内置监听器共享进程级并发信号量，六个模型 POST 入口共用 `proxy_limits.max_concurrency` 个名额，默认 128。准入失败直接返回 503 和 Retry-After，管理请求、模型列表和 OPTIONS 独立处理
+  - 服务启动时读取 `proxy_limits`，请求协程通过 `ContextVar` 获取流式事件大小上限。准入时启动总计时器，请求体解析与鉴权完成后监测下游断开，流式请求同时启动首块计时器
+  - WSGI 写出首个非空响应块前解除首块计时。超时或断开通过当前请求协程的协作等待点中止上游处理，跳过重试与目标切换。凭据结算、API Key 名额归还与最终统计提交期间延后交付中断，每个请求只处理中断一次。响应迭代和关闭结束后取消监听与计时器，释放名额
 - `ListenerRuntime`
   - 由 Application 装配并管理内置 gevent HTTP 监听，提供候选监听上下文给 SettingsService
   - 应用等待事件独立于单个 WSGIServer；监听切换保留服务实例、登录会话和后台任务
@@ -1288,6 +1294,10 @@ HTTP 请求协程和 Hub 在服务线程中运行。上游 HTTP、客户端连�
 - YAML 加载、原子写入和 `fsync` 在原生线程执行；Provider、Auth Group 和系统设置共用配置实例的写锁，覆盖读取快照、修改、保存和运行时重载，配置快照在调用线程更新。
 - `oauth_file_io` 将 Codex / Claude 状态文件、模型目录的完整读改写提交到原生线程；服务实例的文件锁在调用协程侧串行准入，等待者不占用原生工作线程。JSON 写入采用同目录临时文件与原子替换，保留已有文件权限；认证文件读取、目录扫描、元数据与归档访问同样通过原生线程执行。
 - Hook 路径与签名检查、源码读取通过原生线程执行；Hook 缓存加载与清理使用实例协作锁。模块执行和 Hook 回调在请求协程中执行。
+- 内置服务在请求协程中通过共享信号量控制出站脱敏，Provider、Codex OAuth 和 Claude OAuth 共用一个扫描名额。请求体扫描通过 `run_blocking()` 在通用原生线程池执行，等待名额的请求不占用线程。扫描后释放名额，请求级占位符映射随响应迭代使用，按占位符匹配后查表恢复。
+- 代理时限、下游断开与事件大小超限独立于模型故障。提交后的中断通过完成回调保留已知用量和 Codex 账号，映射仅记录实际目标，不触发重试、目标冷却或故障恢复。提交后的本地限制错误由 `RequestObservation` 统一编码为当前下游协议的错误事件。
+- WSGI 关闭默认同步访问日志，错误转交应用日志。监听器每秒汇总过载拒绝数量并检查 Hub 调度延迟，延迟达到一秒时在调度恢复后记录活动模型请求、连接和线程池负载。
+- SSE 和 NDJSON 解码按字节增量识别分隔符，密集分片和事件定期让出调度。单事件默认最多 16 MiB，协议终止标记结束上游读取。上游统计与协议转换共用一次事件解码。独立观察原始字节流和下游统计时使用 1 MiB 的单事件观察缓冲，超限时跳至下一条完整事件。
 - 运行日志使用独立的 `ThreadPool(1)` 消费原生队列，文件输出和控制台等待占用该专用线程。队列容量状态使用原生可重入锁。
 - LLM 数据记录使用另一组独立的 `ThreadPool(1)`、有界原生队列和目录写入状态；请求侧只执行有界快照与入队，协议聚合、哈希、JSON 序列化、提示词原子替换、JSONL 写入和分片 fsync 均在该专用线程执行。
 - LLM 采集状态的原生可重入锁仅协调共享状态；丢弃或写入失败日志在释放采集锁后输出，日志 handler 锁与采集锁之间没有采集侧持锁调用日志的依赖。
@@ -1297,8 +1307,17 @@ HTTP 请求协程和 Hub 在服务线程中运行。上游 HTTP、客户端连�
 ```mermaid
 flowchart LR
     Client[Client / Agent / Console] --> Hub[gevent HTTP greenlets and Hub]
-    Hub -->|cooperative socket I/O| Upstream[Provider upstream]
+    Hub -->|model POST| Gate{ProxyGate}
+    Hub -->|admin, preflight, model list| Flask[Flask application]
+    Gate -->|full| Reject[503 and Retry-After]
+    Gate -->|slot, deadline, disconnect watch| Flask
+    Flask -->|cooperative socket I/O| Upstream[Provider upstream]
+    Upstream --> Frames[Bounded SSE and NDJSON decoder]
+    Frames -->|response iterator| Flask
+    Flask -->|model response closed| Release[Release slot and timers]
     Hub -->|submit repository, config, OAuth or Hook file task| Workers[Native I/O thread pool]
+    Flask -->|outbound redaction| Scan[One shared redaction slot]
+    Scan -->|one request body| Workers
     Workers --> DB[(SQLite WAL)]
     Workers --> YAML[Config YAML / fsync]
     Workers --> OAuthFiles[OAuth JSON snapshots / atomic replacement / archives]
@@ -1612,6 +1631,7 @@ Client / Agent / IDE
 ```mermaid
 sequenceDiagram
     participant Client
+    participant Gate as ProxyGate
     participant Controller
     participant KeyLimits as ApiKeyService
     participant Service
@@ -1621,7 +1641,11 @@ sequenceDiagram
     participant NativeIO
     participant SQLite
 
-    Client->>Controller: POST /v1/chat/completions
+    Client->>Gate: POST /v1/chat/completions
+    break 并发已满
+        Gate-->>Client: 503 + Retry-After
+    end
+    Gate->>Controller: 分配名额并启动总计时
     Controller->>Controller: 按 client_ip.* 解析客户端 IP
     Controller->>Controller: 查询已登记用户；存在则检查请求模型权限
     opt chat.whitelist_enabled=true
@@ -1637,6 +1661,7 @@ sequenceDiagram
         KeyLimits-->>Controller: 幂等释放回调，或 429 + Retry-After
     end
     Controller->>Observation: 准入后创建，保留请求入口的计时起点
+    Controller->>Gate: 监测断开，流式请求启动首块计时
     Controller->>Service: proxy_request()
     Service->>Translator: openai_chat -> openai_responses
     Note over Translator: 工具结果按 input_text / input_image / input_file 保留，并关联原调用 ID
@@ -1685,6 +1710,7 @@ sequenceDiagram
     opt API Key 已准入
         Controller->>KeyLimits: 完成、异常或响应 close 时释放并发
     end
+    Gate->>Gate: 关闭响应后清理计时器和断开监听，释放名额
 ```
 
 ### 6.2 Plain Codex Model -> Codex OAuth Backend

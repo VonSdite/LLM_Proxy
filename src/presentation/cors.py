@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from flask import Flask, Response, make_response, request
 from flask.typing import ResponseReturnValue
 
@@ -50,26 +52,24 @@ def _is_data_plane_path(path: str) -> bool:
     return normalized_path == "/v1" or normalized_path.startswith(DATA_PLANE_PATH_PREFIX)
 
 
+def data_plane_cors_headers(environ: Mapping) -> dict[str, str]:
+    """供 Flask 响应和监听层提前返回的响应共用。"""
+    headers = {
+        "Access-Control-Allow-Origin": environ.get("HTTP_ORIGIN") or "*",
+        "Access-Control-Allow-Methods": DEFAULT_ALLOW_METHODS,
+        "Access-Control-Allow-Headers": environ.get("HTTP_ACCESS_CONTROL_REQUEST_HEADERS") or DEFAULT_ALLOW_HEADERS,
+        "Access-Control-Max-Age": MAX_AGE_SECONDS,
+    }
+    if environ.get("HTTP_ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK") == "true":
+        headers["Access-Control-Allow-Private-Network"] = "true"
+    return headers
+
+
 def _apply_data_plane_cors_headers(response: Response) -> None:
-    origin = request.headers.get("Origin")
-    response.headers["Access-Control-Allow-Origin"] = origin or "*"
-    response.headers["Access-Control-Allow-Methods"] = DEFAULT_ALLOW_METHODS
-    response.headers["Access-Control-Allow-Headers"] = _get_requested_headers()
-    response.headers["Access-Control-Max-Age"] = MAX_AGE_SECONDS
-
-    if request.headers.get("Access-Control-Request-Private-Network") == "true":
-        response.headers["Access-Control-Allow-Private-Network"] = "true"
-
+    response.headers.update(data_plane_cors_headers(request.environ))
     _append_vary_header(response, "Origin")
     _append_vary_header(response, "Access-Control-Request-Method")
     _append_vary_header(response, "Access-Control-Request-Headers")
-
-
-def _get_requested_headers() -> str:
-    requested_headers = request.headers.get("Access-Control-Request-Headers")
-    if requested_headers:
-        return requested_headers
-    return DEFAULT_ALLOW_HEADERS
 
 
 def _append_vary_header(response: Response, header_name: str) -> None:

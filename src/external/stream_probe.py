@@ -5,6 +5,27 @@
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import requests
+from urllib3.exceptions import HTTPError, ReadTimeoutError
+from urllib3.response import HTTPResponse
+
+STREAM_READ_SIZE = 64 * 1024
+
+
+def iter_stream_bytes(response: Any) -> Iterator[bytes]:
+    """限制单次网络读取大小。没有 HTTP 分块的长连接也应立即交付可用字节。"""
+    raw = getattr(response, "raw", None)
+    if isinstance(response, requests.Response) and isinstance(raw, HTTPResponse) and not raw.chunked:
+        try:
+            while block := raw.read1(STREAM_READ_SIZE, decode_content=True):
+                yield block
+        except ReadTimeoutError as exc:
+            raise requests.ReadTimeout(str(exc)) from exc
+        except HTTPError as exc:
+            raise requests.ConnectionError(str(exc)) from exc
+        return
+    yield from response.iter_content(chunk_size=STREAM_READ_SIZE)
+
 
 class StaticUpstreamResponse:
     """为非 requests 响应提供统一元数据与关闭能力。"""
@@ -28,7 +49,8 @@ class StaticUpstreamResponse:
 
 
 class PrefetchedStreamResponse:
-    def __init__(self, response: Any, first_chunk: bytes):
+    def __init__(self, response: Any, first_chunk: bytes, chunks: Iterator[bytes] | None = None):
+        self._chunks = chunks
         self._response = response
         self._first_chunk = first_chunk
         self.status_code = response.status_code
@@ -38,7 +60,10 @@ class PrefetchedStreamResponse:
         if self._first_chunk:
             yield self._first_chunk
             self._first_chunk = b""
-        yield from self._response.iter_content(chunk_size=chunk_size)
+        if self._chunks is not None:
+            yield from self._chunks
+        else:
+            yield from self._response.iter_content(chunk_size=chunk_size)
 
     def close(self) -> None:
         self._response.close()
@@ -63,18 +88,20 @@ def looks_like_sse_chunk(chunk: bytes) -> bool:
 
 
 def probe_stream_response(upstream_response: Any) -> tuple[Any, bool]:
-    chunk_iter = upstream_response.iter_content(chunk_size=None)
-    first_chunk = b""
-    for chunk in chunk_iter:
-        if chunk:
-            first_chunk = chunk
-            break
-
-    if not first_chunk:
-        return BufferedUpstreamResponse(upstream_response, b""), False
-
-    if looks_like_sse_chunk(first_chunk):
-        return PrefetchedStreamResponse(upstream_response, first_chunk), True
-
-    remaining = b"".join(chunk_iter)
-    return BufferedUpstreamResponse(upstream_response, first_chunk + remaining), False
+    chunks = iter_stream_bytes(upstream_response)
+    try:
+        # HTTP 分块边界可能落在 data: 或 event: 内，不能因此按普通 JSON 等到 EOF。
+        prefix = bytearray()
+        for chunk in chunks:
+            if not chunk:
+                continue
+            prefix.extend(chunk)
+            if looks_like_sse_chunk(prefix):
+                return PrefetchedStreamResponse(upstream_response, bytes(prefix), chunks), True
+            token = prefix.lstrip()
+            if len(prefix) >= 256 or not (b"data:".startswith(token) or b"event:".startswith(token)):
+                break
+        return BufferedUpstreamResponse(upstream_response, bytes(prefix) + b"".join(chunks)), False
+    except BaseException:
+        upstream_response.close()
+        raise

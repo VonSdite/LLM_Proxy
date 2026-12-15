@@ -11,8 +11,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from gevent.lock import BoundedSemaphore
+
+from ..proxy_core.limits import current_proxy_request
+from ..utils.blocking_io import run_blocking
+
+# 正则匹配会占用 GIL。各入口在协程侧排队，给数据库、配置和 OAuth 文件操作保留线程。
+_SCAN_SLOT = BoundedSemaphore(1)
+
 PLACEHOLDER_PREFIX = "__LLM_PROXY_REDACTED_"
-PLACEHOLDER_RE = re.compile(r"__LLM_PROXY_REDACTED_[A-Z0-9_]+_\d{4}_[0-9a-f]{12}__")
+PLACEHOLDER_RE = re.compile(r"__LLM_PROXY_REDACTED_[A-Z0-9]+(?:_[A-Z0-9]+)*?_\d{4,}_[0-9a-f]{12}__")
 # 占位符可能嵌套（如 DATABASE_URL 的值整体脱敏后内部还含 URL 凭据占位符），恢复时迭代到稳定。
 MAX_RESTORE_PASSES = 8
 PRIVATE_KEY_RE = re.compile(
@@ -51,8 +59,9 @@ HEADER_SECRET_RE = re.compile(
     r"x-auth-token|x-session-token)\s*:\s*(?P<value>[^\r\n]+)"
 )
 # 连接串/URL 内嵌凭据（scheme://user:pass@host）。占位符吞掉结尾的 @，避免邮箱正则二次吞并主机名。
+# 每段连续的协议名字符只尝试一次。保留开头的标点和数字，避免在长标识符内逐字回溯。
 URL_CREDENTIALS_RE = re.compile(
-    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*://)(?P<userinfo>[^\s/?#]*:[^\s/?#]*)@"
+    r"(?<![A-Za-z0-9+.\-])(?P<scheme>[0-9+.\-]*+[A-Za-z][A-Za-z0-9+.\-]*+://)(?P<userinfo>[^\s/?#]*)@"
 )
 AUTH_SCHEME_SECRET_RE = re.compile(
     r"(?i)\b(?P<prefix>(?:bearer|basic)\s+)(?P<value>[A-Za-z0-9._~+/=-]{16,})(?![A-Za-z0-9._~+/=-])"
@@ -77,24 +86,27 @@ ASSIGNMENT_SECRET_RE = re.compile(
     r"refresh[_\s-]?token|access[_\s-]?token|id[_\s-]?token|session(?:[_\s-]?id)?|"
     r"auth[_\s-]?token|account[_\s-]?key|token|ak|sk"
     r")\b"
-    r"(?:\s*(?:[:=：>＝]|是|为)[\s：:=,，>＝]*|\s+(?:is|as|为|是)?\s*)"
+    r"(?:\s*+(?:[:=：>＝]|是|为)(?:\s++|[：:=,，>＝])*|\s++(?:is|as|为|是)?\s*+)"
     r"|"
     # 环境变量/复合标识符形式：DB_PASSWORD=、AWS_SECRET_ACCESS_KEY= 等。
     # 词边界保证 X_PASSWORD_FILE 这类带后缀的变量不被误伤；ak/sk 太短，只保留上面的词边界形式。
-    r"\b[A-Za-z0-9_]*(?:"
+    r"\b(?=[A-Za-z0-9_]*+\s*+[=：:＝])[A-Za-z0-9_]*(?:"
     r"password|passwd|pwd|api[_]?key|access[_]?key(?:[_]?id)?|"
     r"secret(?:[_]?key)?|secret[_]?access[_]?key|client[_]?secret|"
     r"refresh[_]?token|access[_]?token|id[_]?token|session(?:[_]?id)?|"
     r"auth[_]?token|account[_]?key|database[_]?url|db[_]?url|"
     r"authorization|credentials?|cookie|token"
-    r")\b\s*[=：:＝]\s*"
+    r")\b\s*+[=：:＝]\s*+"
     r"|"
     r"(?:密码|口令|密钥|令牌)"
-    r"(?:\s*(?:[:=：>＝]|是|为)[\s：:=,，>＝]*|\s+(?:is|as|为|是)?\s*)"
+    r"(?:\s*+(?:[:=：>＝]|是|为)(?:\s++|[：:=,，>＝])*|\s++(?:is|as|为|是)?\s*+)"
     r")\s*[\"']?)"
     r"(?P<value>[A-Za-z0-9._~!@#$%^&*+/=?:-]{3,})"
 )
-EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@(?!-?\d+x\.)[A-Za-z0-9.-]+\.[A-Za-z]{2,63}\b")
+# 邮箱候选失败时跳过整段本地名，不从每个点号、连字符后的词边界重复扫描同一段。
+EMAIL_RE = re.compile(
+    r"\b(?:(?P<address>[A-Za-z0-9._%+-]++@(?!-?\d+x\.)[A-Za-z0-9.-]+\.[A-Za-z]{2,63}\b)|[A-Za-z0-9._%+-]++)"
+)
 # 数字边界同时排除小数（0.13812345678）和小数尾巴（13812345678.5）。
 PHONE_RE = re.compile(r"(?<!\d)(?<!\d\.)(?:\+?86[-\s]?)?1[3-9]\d[-\s]?\d{4}[-\s]?\d{4}(?!\d)(?!\.?\d)")
 ID_CARD_RE = re.compile(
@@ -207,10 +219,14 @@ class OutboundPrivacyContext:
     """单次请求内的占位符映射。"""
 
     def __init__(self) -> None:
+        # 后续手机号规则也会扫描已替换的文本，避开可能被再次替换的随机后缀。
         self._nonce = secrets.token_hex(6)
+        while PHONE_RE.search(self._nonce):
+            self._nonce = secrets.token_hex(6)
         self._original_to_placeholder: dict[str, str] = {}
         self._placeholder_to_original: dict[str, str] = {}
         self._placeholder_kind: dict[str, str] = {}
+        self._max_placeholder_length = 0
 
     @property
     def enabled(self) -> bool:
@@ -235,6 +251,7 @@ class OutboundPrivacyContext:
         self._original_to_placeholder[original] = placeholder
         self._placeholder_to_original[placeholder] = original
         self._placeholder_kind[placeholder] = normalized_kind
+        self._max_placeholder_length = max(self._max_placeholder_length, len(placeholder))
         return placeholder
 
     def restore_text(self, text: str) -> str:
@@ -243,10 +260,7 @@ class OutboundPrivacyContext:
             return text
         restored = text
         for _ in range(MAX_RESTORE_PASSES):
-            updated = restored
-            for placeholder, original in self._placeholder_to_original.items():
-                if placeholder in updated:
-                    updated = updated.replace(placeholder, original)
+            updated = PLACEHOLDER_RE.sub(lambda match: self._placeholder_to_original.get(match[0], match[0]), restored)
             if updated == restored:
                 break
             restored = updated
@@ -257,7 +271,7 @@ class OutboundPrivacyContext:
         if not self._placeholder_to_original:
             return text, ""
 
-        pending_start = _find_pending_placeholder_start(text)
+        pending_start = _find_pending_placeholder_start(text, self._max_placeholder_length)
         if pending_start is None:
             return self.restore_text(text), ""
 
@@ -287,6 +301,13 @@ class OutboundPrivacyService:
 
     def sanitize_request_body(self, body: dict[str, Any]) -> OutboundPrivacyResult:
         """脱敏请求体，并返回请求级恢复上下文。"""
+        if current_proxy_request.get() is None:
+            return self._sanitize_body(body)
+        with _SCAN_SLOT:
+            return run_blocking(self._sanitize_body, body)
+
+    @staticmethod
+    def _sanitize_body(body: dict[str, Any]) -> OutboundPrivacyResult:
         context = OutboundPrivacyContext()
         sanitized = _sanitize_value(body, context, path=())
         if not isinstance(sanitized, dict):
@@ -295,11 +316,7 @@ class OutboundPrivacyService:
 
     def sanitize_request_headers(self, headers: Mapping[str, str]) -> dict[str, str]:
         """剔除不应转发给上游的凭据类请求头。"""
-        return {
-            key: value
-            for key, value in headers.items()
-            if str(key).lower() not in SENSITIVE_UPSTREAM_HEADER_NAMES
-        }
+        return {key: value for key, value in headers.items() if str(key).lower() not in SENSITIVE_UPSTREAM_HEADER_NAMES}
 
 
 def _sanitize_value(value: Any, context: OutboundPrivacyContext, *, path: tuple[str, ...]) -> Any:
@@ -354,14 +371,18 @@ def _sanitize_text(text: str, context: OutboundPrivacyContext) -> str:
     sanitized = PRIVATE_KEY_RE.sub(lambda match: context.placeholder_for(match.group(0), "private_key"), text)
     sanitized = SSH_KEY_RE.sub(lambda match: context.placeholder_for(match.group(0), "ssh_key"), sanitized)
     sanitized = HEADER_SECRET_RE.sub(lambda match: _replace_header_secret(match, context), sanitized)
-    sanitized = URL_CREDENTIALS_RE.sub(lambda match: _replace_url_credentials(match, context), sanitized)
+    if "://" in sanitized and "@" in sanitized:
+        sanitized = URL_CREDENTIALS_RE.sub(lambda match: _replace_url_credentials(match, context), sanitized)
     sanitized = ASSIGNMENT_SECRET_RE.sub(lambda match: _replace_assignment_secret(match, context), sanitized)
     sanitized = AUTH_SCHEME_SECRET_RE.sub(lambda match: _replace_auth_scheme_secret(match, context), sanitized)
     sanitized = JWT_RE.sub(lambda match: context.placeholder_for(match.group(0), "jwt"), sanitized)
     sanitized = COMMON_SECRET_RE.sub(lambda match: context.placeholder_for(match.group(0), "secret"), sanitized)
     sanitized = WEBHOOK_URL_RE.sub(lambda match: context.placeholder_for(match.group(0), "webhook_url"), sanitized)
     sanitized = CLI_SECRET_RE.sub(lambda match: _replace_cli_secret(match, context), sanitized)
-    sanitized = EMAIL_RE.sub(lambda match: context.placeholder_for(match.group(0), "email"), sanitized)
+    if "@" in sanitized:
+        sanitized = EMAIL_RE.sub(
+            lambda match: context.placeholder_for(match[0], "email") if match["address"] else match[0], sanitized
+        )
     sanitized = PHONE_RE.sub(lambda match: context.placeholder_for(match.group(0), "phone"), sanitized)
     sanitized = ID_CARD_RE.sub(lambda match: context.placeholder_for(match.group(0), "id_card"), sanitized)
     sanitized = BANK_CARD_CANDIDATE_RE.sub(lambda match: _replace_bank_card(match, context), sanitized)
@@ -379,6 +400,8 @@ def _replace_header_secret(match: re.Match[str], context: OutboundPrivacyContext
 
 def _replace_url_credentials(match: re.Match[str], context: OutboundPrivacyContext) -> str:
     userinfo = match.group("userinfo")
+    if ":" not in userinfo:
+        return match[0]
     placeholder = context.placeholder_for(f"{userinfo}@", "url_credentials")
     return f"{match.group('scheme')}{placeholder}"
 
@@ -497,7 +520,7 @@ def _restore_value(value: Any, context: OutboundPrivacyContext) -> Any:
     return value
 
 
-def _find_pending_placeholder_start(text: str) -> int | None:
+def _find_pending_placeholder_start(text: str, max_length: int) -> int | None:
     search_pos = 0
     last_complete_end = 0
     while True:
@@ -506,7 +529,11 @@ def _find_pending_placeholder_start(text: str) -> int | None:
             break
         match = PLACEHOLDER_RE.match(text, prefix_index)
         if match is None:
-            return prefix_index
+            # 长度已超过本次请求可能产生的占位符，原样输出并继续寻找下一段。
+            if len(text) - prefix_index < max_length:
+                return prefix_index
+            search_pos = prefix_index + len(PLACEHOLDER_PREFIX)
+            continue
         last_complete_end = match.end()
         search_pos = match.end()
 

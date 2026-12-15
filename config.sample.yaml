@@ -3,6 +3,17 @@ server:
   port: 8080
   host: 127.0.0.1
 
+# 内置 HTTP 服务的模型请求限制。各项为正整数，修改后重启生效。
+proxy_limits:
+  # 进程内共享并发上限，超过时直接返回 503。管理页面与模型列表独立访问。
+  max_concurrency: 128
+  # 流式请求从开始处理上游调用到准备写出首块响应的最长秒数。
+  first_response_timeout_seconds: 300
+  # 单个请求自准入起的总时限，包含请求体接收、重试和响应传输。
+  total_timeout_seconds: 1800
+  # 单条上游 SSE 事件或 NDJSON 行的字节上限，默认 16 MiB。
+  max_stream_event_bytes: 16777216
+
 database:
   # 可选，默认是 data/requests.db
   path: data/requests.db

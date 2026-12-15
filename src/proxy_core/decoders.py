@@ -6,10 +6,15 @@ from __future__ import annotations
 
 import codecs
 import json
-import re
+import time
 from collections.abc import Iterable, Iterator
+from typing import TypeVar
+
+from gevent import sleep
 
 from .contracts import StreamEvent
+from .limits import DEFAULT_LIMITS, current_proxy_request
+from .stream_frames import StreamFrames
 
 KNOWN_STREAM_FORMATS = {
     "auto",
@@ -19,8 +24,6 @@ KNOWN_STREAM_FORMATS = {
     "raw_text",
     "nonstream",
 }
-
-_SSE_SEPARATOR = re.compile(r"\r?\n\r?\n")
 
 
 def resolve_stream_format(
@@ -45,45 +48,67 @@ def resolve_stream_format(
     return "nonstream"
 
 
+_T = TypeVar("_T")
+
+
+def _cooperative(items: Iterable[_T]) -> Iterator[_T]:
+    """密集数据每八次检查时间片，正延迟允许 Hub 轮询新的套接字事件。"""
+    deadline = time.monotonic() + 0.001
+    for index, item in enumerate(items, 1):
+        if index % 8 == 0 and time.monotonic() >= deadline:
+            sleep(0.001)
+            deadline = time.monotonic() + 0.001
+        yield item
+
+
 def decode_stream_events(chunks: Iterable[bytes], stream_format: str) -> Iterator[StreamEvent]:
+    """限制未完成事件的大小，遇到协议终止标记即停止读取。"""
     normalized = str(stream_format).strip().lower()
-    if normalized in {"sse_json", "sse_text"}:
-        yield from _decode_sse_events(chunks, parse_json=(normalized == "sse_json"))
-        return
-    if normalized == "ndjson":
-        yield from _decode_ndjson_events(chunks)
-        return
     if normalized == "raw_text":
-        yield from _decode_raw_text_events(chunks)
+        yield from _decode_raw_text_events(_cooperative(chunks))
         return
-    raise ValueError(f"Unsupported stream decoder format: {stream_format}")
+    if normalized not in {"sse_json", "sse_text", "ndjson"}:
+        raise ValueError(f"Unsupported stream decoder format: {stream_format}")
+
+    state = current_proxy_request.get()
+    limits = state.limits if state else DEFAULT_LIMITS
+    frames = StreamFrames(ndjson=normalized == "ndjson", max_bytes=limits.max_stream_event_bytes)
+    # 分片与事件两层分别让出调度，兼顾大事件拆成大量碎片和单个块包含大量事件。
+    complete = (frame for chunk in _cooperative(chunks) for frame in frames.feed(chunk))
+    for frame in _cooperative(complete):
+        for event in _parse_frame(frame, normalized):
+            yield event
+            if _is_stream_end(event, normalized):
+                return
+    tail = frames.finish()
+    if tail.strip():
+        yield from _parse_frame(tail, normalized)
 
 
-def _decode_sse_events(chunks: Iterable[bytes], *, parse_json: bool) -> Iterator[StreamEvent]:
-    decoder = codecs.getincrementaldecoder("utf-8")()
-    buffer = ""
-    for chunk in chunks:
-        if not chunk:
-            continue
-        buffer += decoder.decode(chunk)
-        buffer, events = _split_sse_buffer(buffer)
-        for event_text in events:
-            yield from _parse_sse_event(event_text, parse_json=parse_json)
+def _is_stream_end(event: StreamEvent, stream_format: str) -> bool:
+    """只依据上游协议终止标记停止读取，finish_reason 之后仍可能有 usage。"""
+    if event.kind == "done":
+        return True
+    if event.kind != "json" or not isinstance(event.payload, dict):
+        return False
+    kind = event.payload.get("type") or event.event
+    return kind in (
+        "message_stop",
+        "response.completed",
+        "response.done",
+        "response.incomplete",
+        "response.failed",
+        "response.cancelled",
+        "response.canceled",
+    ) or (stream_format == "ndjson" and event.payload.get("done") is True)
 
-    buffer += decoder.decode(b"", final=True)
-    if buffer.strip():
-        yield from _parse_sse_event(buffer, parse_json=parse_json)
 
-
-def _split_sse_buffer(buffer: str) -> tuple[str, list[str]]:
-    events: list[str] = []
-    while True:
-        match = _SSE_SEPARATOR.search(buffer)
-        if not match:
-            break
-        events.append(buffer[: match.start()])
-        buffer = buffer[match.end() :]
-    return buffer, events
+def _parse_frame(frame: str, stream_format: str) -> Iterator[StreamEvent]:
+    if stream_format == "ndjson":
+        if line := frame.strip():
+            yield from _parse_json_line(line)
+    else:
+        yield from _parse_sse_event(frame, parse_json=stream_format == "sse_json")
 
 
 def _parse_sse_event(event_text: str, *, parse_json: bool) -> Iterator[StreamEvent]:
@@ -123,28 +148,6 @@ def _parse_sse_event(event_text: str, *, parse_json: bool) -> Iterator[StreamEve
         return
 
     yield StreamEvent(kind="text", payload=data_text, raw=normalized, event=event_name)
-
-
-def _decode_ndjson_events(chunks: Iterable[bytes]) -> Iterator[StreamEvent]:
-    decoder = codecs.getincrementaldecoder("utf-8")()
-    buffer = ""
-    for chunk in chunks:
-        if not chunk:
-            continue
-        buffer += decoder.decode(chunk)
-        while True:
-            newline_index = buffer.find("\n")
-            if newline_index == -1:
-                break
-            line = buffer[:newline_index].strip()
-            buffer = buffer[newline_index + 1 :]
-            if not line:
-                continue
-            yield from _parse_json_line(line)
-
-    buffer += decoder.decode(b"", final=True)
-    if buffer.strip():
-        yield from _parse_json_line(buffer.strip())
 
 
 def _parse_json_line(line: str) -> Iterator[StreamEvent]:

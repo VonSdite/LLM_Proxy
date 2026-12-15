@@ -22,6 +22,7 @@ from ..config.auth_group_manager import (
 from ..executors import OpenedUpstreamResponse, build_default_executor_registry
 from ..external import LLMProvider
 from ..hooks import HookContext, HookErrorType
+from ..proxy_core.limits import protect_proxy_cleanup
 from ..translators import build_default_translator_registry
 from ..translators.stream_aggregator import (
     StreamAggregationError,
@@ -232,6 +233,7 @@ class ProxyService:
             selected_auth: SelectedAuthEntry | None = None
             attempt_finalized = False
 
+            @protect_proxy_cleanup()
             def finalize_attempt(
                 *,
                 status_code: int | None = None,

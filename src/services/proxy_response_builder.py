@@ -18,12 +18,13 @@ from ..hooks import HookAbortError, HookContext, HookErrorType
 from ..proxy_core import (
     DownstreamChunk,
     StreamEvent,
-    decode_stream_events,
     encode_downstream_chunk,
     encode_downstream_response_body,
     is_terminal_chunk,
     should_emit_terminal_chunk,
 )
+from ..proxy_core.limits import ProxyInterrupted, protect_proxy_cleanup
+from ..proxy_core.stream_frames import StreamEventTooLarge
 from ..proxy_core.usage import (
     USAGE_STATUS_UNKNOWN,
     create_usage_meta,
@@ -38,6 +39,7 @@ from ..translators.stream_aggregator import (
 )
 from .outbound_privacy import OutboundPrivacyContext
 from .proxy_trace_logger import ProxyTraceLogger
+from .upstream_observation import iter_upstream_events
 
 
 class _PrefetchedStreamIterator:
@@ -154,6 +156,8 @@ class StreamPrivacyRestorer:
             if pending:
                 self._pending_by_key[key] = pending
                 self._template_by_key[key] = (chunk, path)
+            else:
+                self._template_by_key.pop(key, None)
             return restored
         if isinstance(value, dict):
             changed = False
@@ -284,6 +288,7 @@ class ProxyResponseBuilder:
             nonlocal downstream_cancelled
             downstream_cancelled = True
 
+        @protect_proxy_cleanup()
         def safe_on_complete(
             *,
             outcome: str,
@@ -345,7 +350,14 @@ class ProxyResponseBuilder:
                 except Exception as exc:
                     self._logger.error("Error in on_stream_failure callback: %s", exc)
             should_record_completion = outcome == "success" or hook_abort is not None
-            if downstream_started and outcome in {"client_cancelled", "upstream_error", "processing_error"}:
+            if outcome in {"client_cancelled", "proxy_interrupted"}:
+                completion_meta["stream_interrupted"] = True
+            if downstream_started and outcome in {
+                "client_cancelled",
+                "proxy_interrupted",
+                "upstream_error",
+                "processing_error",
+            }:
                 should_record_completion = True
             if on_complete and should_record_completion:
                 try:
@@ -413,11 +425,7 @@ class ProxyResponseBuilder:
                         yield encoded_chunk
 
             try:
-                upstream_chunks = self._iter_stream_chunks_with_trace(
-                    response.iter_content(chunk_size=None),
-                    upstream_payload_buffer,
-                )
-                for event in decode_stream_events(upstream_chunks, opened.stream_format):
+                for event in self._upstream_events(opened, upstream_payload_buffer):
                     if event.kind == "json" and isinstance(event.payload, dict):
                         self._update_meta_from_payload(
                             meta,
@@ -543,6 +551,13 @@ class ProxyResponseBuilder:
                         "Upstream stream interrupted",
                         "upstream_stream_error",
                     )
+            except (ProxyInterrupted, StreamEventTooLarge) as exc:
+                completion_outcome = "proxy_interrupted"
+                completion_trace_error_type = (
+                    exc.reason if isinstance(exc, ProxyInterrupted) else "stream_event_too_large"
+                )
+                completion_error_message = str(exc)
+                raise
             except GeneratorExit:
                 completion_outcome = "client_cancelled"
                 completion_trace_error_type = "client_cancelled"
@@ -692,13 +707,9 @@ class ProxyResponseBuilder:
         meta = self._create_empty_meta()
 
         try:
-            upstream_chunks = self._iter_stream_chunks_with_trace(
-                response.iter_content(chunk_size=None),
-                upstream_payload_buffer,
-            )
 
             def collect_upstream_events() -> Iterator[StreamEvent]:
-                for event in decode_stream_events(upstream_chunks, opened.stream_format):
+                for event in self._upstream_events(opened, upstream_payload_buffer):
                     if event.kind == "json" and isinstance(event.payload, dict):
                         self._update_meta_from_payload(
                             meta,
@@ -1158,16 +1169,15 @@ class ProxyResponseBuilder:
         )
         return Response(body, status=opened.status_code, headers=headers), summary
 
-    def _iter_stream_chunks_with_trace(
-        self,
-        upstream_chunks: Iterator[bytes],
-        payload_buffer: bytearray | None,
-    ) -> Iterator[bytes]:
-        for chunk in upstream_chunks:
-            if not chunk:
-                continue
+    def _upstream_events(
+        self, opened: OpenedUpstreamResponse, payload_buffer: bytearray | None
+    ) -> Iterator[StreamEvent]:
+        def trace_chunk(chunk):
             self._extend_trace_buffer(payload_buffer, chunk)
-            yield chunk
+
+        return iter_upstream_events(
+            opened.response, opened.stream_format, trace_chunk if payload_buffer is not None else None
+        )
 
     def _guard_stream_chunk(
         self,

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import codecs
 import json
 import logging
 import time
 from collections.abc import Callable
 from typing import Any
 
+from ..proxy_core.encoder import encode_downstream_chunk
+from ..proxy_core.limits import ProxyInterrupted, protect_proxy_cleanup
+from ..proxy_core.stream_frames import OBSERVATION_LIMIT, StreamEventTooLarge, StreamFrames
 from ..proxy_core.usage import create_usage_meta, merge_usage_meta, public_usage_meta
 from ..utils.local_time import now_local_datetime
 from ..utils.request_metrics import output_tps
@@ -44,8 +46,7 @@ class RequestObservation:
         self.status_code = None
         self.stream = False
         self.finished = False
-        self.buffer = ""
-        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.frames = StreamFrames(ndjson=False, max_bytes=OBSERVATION_LIMIT, observe=True)
         self.source_format = "openai_chat"
         self.upstream_attempts = []
         self.attempt_token = None
@@ -86,10 +87,7 @@ class RequestObservation:
     def feed(self, chunk: bytes | str) -> None:
         """同一响应块内的事件使用相同时间，事件缓存有大小上限。"""
         received_at = time.perf_counter()
-        self.buffer += self.decoder.decode(chunk) if isinstance(chunk, bytes) else chunk
-        self.buffer = self.buffer.replace("\r\n", "\n")
-        while "\n\n" in self.buffer:
-            event, self.buffer = self.buffer.split("\n\n", 1)
+        for event in self.frames.feed(chunk):
             data = "\n".join(line[5:].lstrip(" ") for line in event.splitlines() if line.startswith("data:"))
             if data == "[DONE]":
                 self.terminal = True
@@ -100,8 +98,7 @@ class RequestObservation:
                 continue
             if isinstance(payload, dict):
                 self.observe_payload(payload, received_at)
-        if len(self.buffer) > 1_048_576:
-            self.buffer = ""
+        if self.frames.skipped:
             self.measurable = False
 
     def observe_payload(self, payload: dict[str, Any], received_at: float) -> None:
@@ -110,7 +107,15 @@ class RequestObservation:
         status = response.get("status") if isinstance(response, dict) else payload.get("status")
         if payload.get("error") or kind in {"error", "response.failed"} or status == "failed":
             self.error_type = "stream_error"
-        if kind in {"message_stop", "response.completed", "response.failed", "response.incomplete"}:
+        if kind in {
+            "message_stop",
+            "response.completed",
+            "response.done",
+            "response.failed",
+            "response.incomplete",
+            "response.cancelled",
+            "response.canceled",
+        }:
             self.terminal = True
         merge_usage_meta(self.meta, payload, source_format=self.source_format)
         content = False
@@ -145,6 +150,7 @@ class RequestObservation:
             if self.first_at is None:
                 self.first_at = received_at
 
+    @protect_proxy_cleanup()
     def finish(self, outcome: str, *, status_code: int | None = None, error_type: str | None = None) -> None:
         if self.finished:
             return
@@ -153,7 +159,7 @@ class RequestObservation:
             self.status_code = status_code
         if error_type:
             self.error_type = error_type
-        if self.error_type or (self.status_code is not None and self.status_code >= 400):
+        if self.error_type or (outcome != "cancelled" and self.status_code is not None and self.status_code >= 400):
             outcome = "error"
         self._call_capture("finish", outcome)
         usage = public_usage_meta(self.meta)
@@ -201,6 +207,13 @@ class RequestObservation:
             tps_unavailable_reason=tps_unavailable_reason,
         )
 
+    def interrupted(self, exc: ProxyInterrupted) -> None:
+        """连接中断独立于上游错误，已提交的流保留原始 HTTP 状态。"""
+        if exc.cancelled:
+            self.finish("success" if self.terminal else "cancelled", status_code=self.status_code or 499)
+        else:
+            self.finish("error", status_code=self.status_code or 504, error_type=exc.reason)
+
     def wrap(self, response: Any, source_format: str) -> Any:
         self.status_code = response.status_code
         self.source_format = source_format
@@ -241,6 +254,30 @@ class RequestObservation:
                     self._call_capture("feed", chunk)
                     yield chunk
                 exhausted = True
+            except (ProxyInterrupted, StreamEventTooLarge) as exc:
+                if isinstance(exc, ProxyInterrupted):
+                    self.interrupted(exc)
+                    if exc.cancelled or self.terminal:
+                        raise
+                    error_type = exc.reason
+                    message = "Proxy request deadline exceeded"
+                else:
+                    error_type = "stream_event_too_large"
+                    message = str(exc)
+                    self.finish("error", error_type=error_type)
+                    if self.terminal:
+                        return
+                # 已提交首帧时使用原协议结束流，代理本地限制不参与上游重试。
+                from .proxy_response_builder import ProxyResponseBuilder
+
+                for error in ProxyResponseBuilder.build_stream_error_chunks(
+                    downstream_target_format=source_format,
+                    message=message,
+                    error_type=error_type,
+                    response_id="stream_error",
+                    response_model=str(self.meta.get("response_model") or ""),
+                ):
+                    yield encode_downstream_chunk(error, source_format)
             except GeneratorExit:
                 raise
             except BaseException:

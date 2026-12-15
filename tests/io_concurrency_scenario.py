@@ -87,8 +87,9 @@ def main() -> None:
         sink = CaptureHandler()
         sink.lock = get_original("_thread", "RLock")()
         application._log_listener.handlers += (sink,)
-        server = WSGIServer(("127.0.0.1", 0), application._flask_app, log=None)
-        server.start()
+        application._listener_runtime.start("127.0.0.1", 0)
+        server = application._listener_runtime._server
+        assert server is not None and server.log is not sys.stderr
         base_url = f"http://127.0.0.1:{server.server_port}"
         holder = sqlite3.connect(str(root / "requests.db"))
         try:
@@ -165,7 +166,6 @@ def main() -> None:
         finally:
             holder.rollback()
             holder.close()
-            server.stop()
             upstream_server.stop()
             application.close()
 

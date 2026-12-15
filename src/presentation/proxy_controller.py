@@ -16,6 +16,8 @@ from werkzeug.wsgi import ClosingIterator
 
 from ..application.app_context import AppContext
 from ..hooks import HookAbortError
+from ..proxy_core.limits import UPSTREAM_START, ProxyInterrupted
+from ..proxy_core.stream_frames import StreamEventTooLarge
 from ..services.api_key_service import ApiKeyRequestError
 from ..services.claude_proxy_service import CLAUDE_PROVIDER_NAME
 from ..services.codex_proxy_service import CODEX_PROVIDER_NAME
@@ -762,6 +764,9 @@ class ProxyController:
                 api_key_id=api_key_id,
             )
             observation.activate()
+            start_upstream = request.environ.get(UPSTREAM_START)
+            if start_upstream is not None:
+                start_upstream(bool(request_data.get("stream")))
             on_proxy_complete = observation.complete
 
             if is_model_mapping:
@@ -812,6 +817,10 @@ class ProxyController:
             if release_request is not None:
                 response_holds_slot = self._hold_api_key_stream_slot(result, release_request)
             return result
+        except ProxyInterrupted as exc:
+            if observation is not None:
+                observation.interrupted(exc)
+            raise
         except ValueError as exc:
             if observation is not None:
                 observation.finish("error", status_code=400, error_type="invalid_request_error")
@@ -1071,6 +1080,9 @@ class ProxyController:
                 api_key_id=api_key_id,
             )
             observation.activate()
+            start_upstream = request.environ.get(UPSTREAM_START)
+            if start_upstream is not None:
+                start_upstream(bool(request_data.get("stream")))
             on_proxy_complete = observation.complete
 
             if is_model_mapping:
@@ -1157,6 +1169,26 @@ class ProxyController:
             if release_request is not None:
                 response_holds_slot = self._hold_api_key_stream_slot(result, release_request)
             return result
+        except ProxyInterrupted as exc:
+            if observation is not None:
+                observation.interrupted(exc)
+            raise
+        except StreamEventTooLarge as exc:
+            if observation is not None:
+                observation.finish("error", status_code=502, error_type="stream_event_too_large")
+            return self._error_response(
+                str(exc),
+                502,
+                error_type="stream_event_too_large" if resolved_error_format == "claude_chat" else "upstream_error",
+                code="stream_event_too_large",
+                error_format=resolved_error_format,
+                trace_id=trace_id,
+                route_name=route_name,
+                client_ip=client_ip,
+                provider_name=provider_name,
+                request_model=model_name,
+                target_format=resolved_target_format,
+            )
         except HookAbortError as exc:
             if observation is not None:
                 observation.finish("error", status_code=exc.status_code, error_type=exc.error_type)
@@ -1582,7 +1614,9 @@ class ProxyController:
             def complete_mapped_request(meta: dict[str, Any]) -> None:
                 if stream_failed:
                     return
-                self._model_mapping_service.record_success(selection)
+                # 本地限制和断连只结算已收到的用量，不覆盖并发请求设置的目标状态。
+                if not meta.get("stream_interrupted"):
+                    self._model_mapping_service.record_success(selection)
                 completion_meta = dict(meta)
                 completion_meta["target_model_id"] = target_model_id
                 on_complete(completion_meta)
@@ -1602,6 +1636,8 @@ class ProxyController:
                     force_safe_desensitization=force_desensitization,
                     replay_identity=replay_identity,
                 )
+            except StreamEventTooLarge:
+                raise
             except Exception as exc:
                 self._logger.error("Mapped target raised an exception: model=%s error=%s", target_model_id, exc)
                 result = None

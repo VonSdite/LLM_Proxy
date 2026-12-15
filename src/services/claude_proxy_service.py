@@ -16,12 +16,13 @@ from flask import Response
 from ..application.app_context import AppContext
 from ..proxy_core import (
     DownstreamChunk,
-    decode_stream_events,
     encode_downstream_chunk,
     encode_downstream_response_body,
     is_terminal_chunk,
     should_emit_terminal_chunk,
 )
+from ..proxy_core.limits import ProxyInterrupted
+from ..proxy_core.stream_frames import StreamEventTooLarge
 from ..proxy_core.usage import public_usage_meta
 from ..translators.tool_result_utils import UnsupportedToolResultContent
 from ..utils.http_headers import merge_http_headers
@@ -38,7 +39,7 @@ from .claude_oauth_service import ClaudeAuthCandidate, ClaudeOAuthService
 from .outbound_privacy import OutboundPrivacyContext, OutboundPrivacyService
 from .proxy_response_builder import ProxyResponseBuilder, StreamPrivacyRestorer
 from .proxy_service import ProxyErrorInfo
-from .upstream_observation import observe_response
+from .upstream_observation import iter_upstream_events, observe_response
 
 CLAUDE_MESSAGES_URL = "https://api.anthropic.com/v1/messages?beta=true"
 CLAUDE_PROVIDER_NAME = "claude"
@@ -576,7 +577,7 @@ class ClaudeProxyService:
                     yield encoded_chunk
 
             try:
-                for event in decode_stream_events(response.iter_content(chunk_size=None), "sse_json"):
+                for event in iter_upstream_events(response, "sse_json"):
                     if event.kind == "json" and isinstance(event.payload, dict):
                         ProxyResponseBuilder._update_meta_from_payload(
                             meta,
@@ -612,7 +613,8 @@ class ClaudeProxyService:
                                 if terminal_chunk:
                                     terminal_sent = True
                                 yield encoded
-            except GeneratorExit:
+            except (GeneratorExit, ProxyInterrupted, StreamEventTooLarge):
+                # 本地中断不计入 OAuth 认证失败，已提交的流仍需结算已知用量。
                 downstream_cancelled = True
                 raise
             except (requests.exceptions.RequestException, OSError) as exc:
@@ -711,8 +713,11 @@ class ClaudeProxyService:
                     and (downstream_cancelled or transport_failed or processing_failed or bool(upstream_error_message))
                 )
                 if on_complete is not None and should_record_completion:
+                    completion_meta = public_usage_meta(meta)
+                    if downstream_cancelled and not completed:
+                        completion_meta["stream_interrupted"] = True
                     try:
-                        on_complete(public_usage_meta(meta))
+                        on_complete(completion_meta)
                     except Exception as exc:
                         self._logger.error("Error in Claude on_complete callback: %s", exc)
 
