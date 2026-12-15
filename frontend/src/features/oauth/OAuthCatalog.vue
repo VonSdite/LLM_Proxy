@@ -39,12 +39,11 @@ async function add() {
         <UiHelpPopover :label="image ? '图片模型说明' : '文本模型说明'">
           <template v-if="image">
             <p>
-              /v1/images/generations 与 /v1/images/edits 可指定这里的模型；未传 model
-              时使用默认模型。
+              生成和编辑使用独立的 Images 接口。客户端指定的模型优先，省略 model
+              时使用默认图片模型。编辑一次最多可指定 5 张参考图。
             </p>
             <p>
-              Codex Responses 的 image_generation
-              工具未指定图片模型时也使用默认值。默认模型只影响自动补齐，不限制手动指定其他模型。
+              这里设置的是请求模型。上游可能将不同型号映射到同一模型，实际返回值以请求明细中的响应模型为准。
             </p>
           </template>
           <template v-else>

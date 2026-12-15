@@ -17,7 +17,6 @@ function fixture(): SystemSettings {
       proxy: '',
       verify_ssl: false,
       safe_desensitization_enabled: false,
-      responses_lite_compatibility_enabled: false,
     },
     api_keys: { enabled: false },
     model_mapping: { enabled: true },

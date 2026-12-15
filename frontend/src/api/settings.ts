@@ -12,7 +12,6 @@ export interface SystemSettings {
     proxy: string
     verify_ssl: boolean
     safe_desensitization_enabled: boolean
-    responses_lite_compatibility_enabled: boolean
   }
   api_keys: { enabled: boolean }
   model_mapping: { enabled: boolean }

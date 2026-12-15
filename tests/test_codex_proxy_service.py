@@ -55,9 +55,6 @@ class FakeConfigManager:
     def __init__(self, *, oauth_safe_desensitization_enabled: bool = False) -> None:
         self.oauth_safe_desensitization_enabled = oauth_safe_desensitization_enabled
 
-    def is_oauth_responses_lite_compatibility_enabled(self) -> bool:
-        return False
-
     def get_oauth_proxy(self) -> None:
         return None
 
@@ -349,7 +346,7 @@ class CodexProxyServiceTests(unittest.TestCase):
         self.assertEqual("gpt-5.4", body["model"])
         self.assertTrue(body["stream"])
         self.assertFalse(body["store"])
-        self.assertTrue(body["parallel_tool_calls"])
+        self.assertFalse(body["parallel_tool_calls"])
         self.assertEqual(["reasoning.encrypted_content"], body["include"])
         self.assertEqual(
             [
@@ -489,6 +486,7 @@ class CodexProxyServiceTests(unittest.TestCase):
         self.assertEqual(
             {
                 "type": "image_generation",
+                "action": "generate",
                 "output_format": "png",
                 "model": "gpt-image-2",
             },
@@ -877,10 +875,10 @@ class CodexProxyServiceTests(unittest.TestCase):
         self.assertEqual("account-access-second", captured_headers[1]["Chatgpt-Account-Id"])
         self.assertTrue(all(body["stream"] is True for body in captured_bodies))
         self.assertTrue(all(body["store"] is False for body in captured_bodies))
-        self.assertTrue(all(body["parallel_tool_calls"] is True for body in captured_bodies))
+        self.assertTrue(all("parallel_tool_calls" not in body and "tools" not in body for body in captured_bodies))
         self.assertTrue(all(headers.get("Version", "") == CODEX_CLIENT_VERSION for headers in captured_headers))
         self.assertTrue(all(headers["User-Agent"] == CODEX_USER_AGENT for headers in captured_headers))
-        self.assertTrue(all(headers["Originator"] == "codex-tui" for headers in captured_headers))
+        self.assertTrue(all(headers["Originator"] == "codex_cli_rs" for headers in captured_headers))
         self.assertTrue(all(headers["Session_id"] for headers in captured_headers))
         self.assertEqual(captured_headers[0]["Session-Id"], captured_headers[1]["Session-Id"])
         self.assertTrue(
@@ -1140,66 +1138,7 @@ class CodexProxyServiceTests(unittest.TestCase):
                 self.assertEqual(client_metadata, captured["json"]["client_metadata"])
                 self.assertNotIn("instructions", captured["json"])
 
-    def test_lite_compatibility_converts_tools_and_keeps_history(self) -> None:
-        header = "x-openai-internal-codex-responses-lite"
-        key = "ws_request_header_x_openai_internal_codex_responses_lite"
-        namespace = {"type": "namespace", "name": "functions", "tools": [{"type": "custom", "name": "exec"}]}
-        history = [
-            {"type": "custom_tool_call", "call_id": "call_1", "name": "exec", "input": "text(1)"},
-            {"type": "custom_tool_call_output", "call_id": "call_1", "output": "1"},
-        ]
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
-            write_auth_file(root, "codex-lite.json", "access-lite", mtime=2000)
-            ctx = build_context(root)
-            oauth = CodexOAuthService(ctx)
-            oauth.add_model("gpt-6.3-astra")
-            oauth.set_default_image_model("gpt-image-2.6-flare")
-            service = CodexProxyService(ctx, oauth)
-            for headers, metadata in [({header: "true"}, {}), ({}, {key: True}), ({header: "true"}, {key: "true"})]:
-                with self.subTest(headers=headers, metadata=metadata):
-                    payload = {
-                        "model": "gpt-6.3-astra",
-                        "client_metadata": {**metadata, "keep": "value"},
-                        "reasoning": {"context": "all_turns", "effort": "medium"},
-                        "tools": [
-                            {"type": "function", "name": "demo", "parameters": {"type": "object", "properties": {}}}
-                        ],
-                        "input": [
-                            {"type": "additional_tools", "tools": [namespace]},
-                            *history,
-                            {"type": "additional_tools", "tools": [namespace]},
-                        ],
-                    }
-                    original = json.dumps(payload)
-                    upstream = FakeHTTPResponse(
-                        status_code=200,
-                        chunks=[b'data: {"type":"response.completed","response":{"id":"resp_lite","output":[]}}\n\n'],
-                    )
-                    with (
-                        patch.object(
-                            ctx.config_manager, "is_oauth_responses_lite_compatibility_enabled", return_value=True
-                        ),
-                        patch("src.services.codex_proxy_service.requests.post", return_value=upstream) as post,
-                    ):
-                        _, status, failure = service.proxy_request(
-                            payload, headers, resolved_target_format="openai_responses"
-                        )
-                    self.assertIsNone(failure)
-                    self.assertEqual(status, 200)
-                    self.assertEqual(json.dumps(payload), original)
-                    self.assertNotIn(header, {k.lower() for k in post.call_args.kwargs["headers"]})
-                    body = post.call_args.kwargs["json"]
-                    self.assertEqual(body["client_metadata"], {"keep": "value"})
-                    self.assertEqual(body["reasoning"], {"effort": "medium"})
-                    self.assertEqual(body["input"], history)
-                    self.assertEqual(
-                        [tool["type"] for tool in body["tools"]], ["function", "namespace", "image_generation"]
-                    )
-                    self.assertEqual(body["tools"][1], namespace)
-                    self.assertEqual(body["tools"][2]["model"], "gpt-image-2.6-flare")
-
-    def test_image_generation_request_uses_codex_tool_and_returns_images_response(self) -> None:
+    def test_image_generation_calls_standalone_endpoint_and_preserves_actual_model(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             write_auth_file(root, "codex-first.json", "access-first", mtime=2000)
@@ -1209,42 +1148,39 @@ class CodexProxyServiceTests(unittest.TestCase):
             proxy_service = CodexProxyService(ctx, oauth_service)
             captured_body: dict[str, Any] = {}
             captured_headers: dict[str, str] = {}
-            completed_event = {
-                "type": "response.completed",
-                "response": {
-                    "id": "resp_image",
-                    "created_at": 1770000000,
-                    "model": "gpt-5.4",
-                    "tool_usage": {
-                        "image_gen": {
-                            "input_tokens": 4,
-                            "input_tokens_details": {"image_tokens": 0, "text_tokens": 4},
-                            "output_tokens": 6,
-                            "output_tokens_details": {"image_tokens": 6, "text_tokens": 0},
-                            "total_tokens": 10,
-                        }
-                    },
-                    "output": [
-                        {
-                            "type": "image_generation_call",
-                            "output_format": "png",
-                            "result": "aGVsbG8=",
-                            "revised_prompt": "draw a tidy diagram",
-                        }
-                    ],
+            native_payload = {
+                "created": 1770000000,
+                "model": "gpt-image-2-codex",
+                "output_format": "png",
+                "safety_identifier": "private",
+                "data": [
+                    {
+                        "b64_json": "aGVsbG8=",
+                        "generation_id": "gen_123",
+                        "image_metadata": {"detail": "test"},
+                        "revised_prompt": "draw a tidy diagram",
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 4,
+                    "input_tokens_details": {"image_tokens": 0, "text_tokens": 4},
+                    "output_tokens": 6,
+                    "output_tokens_details": {"image_tokens": 6, "text_tokens": 0},
+                    "total_tokens": 10,
                 },
             }
-            completed_chunk = f"data: {json.dumps(completed_event)}\n\n".encode("utf-8")
+            incoming = json.dumps(native_payload).encode("utf-8")
 
             def fake_post(url, headers=None, json=None, stream=None, timeout=None, **kwargs):
-                del timeout, kwargs
-                self.assertEqual(CODEX_BACKEND_RESPONSES_URL, url)
+                self.assertEqual("https://chatgpt.com/backend-api/codex/images/generations", url)
                 self.assertTrue(stream)
+                self.assertFalse(kwargs["allow_redirects"])
                 captured_headers.update(dict(headers or {}))
                 captured_body.update(dict(json or {}))
                 return FakeHTTPResponse(
                     status_code=200,
-                    chunks=[completed_chunk],
+                    body=incoming,
+                    headers={"Content-Type": "application/json", "x-codex-imagegen-request-id": "req_123"},
                 )
 
             complete_meta: dict[str, Any] = {}
@@ -1265,17 +1201,29 @@ class CodexProxyServiceTests(unittest.TestCase):
         self.assertIsNone(failure)
         self.assertEqual(200, status_code)
         self.assertEqual("Bearer access-first", captured_headers["Authorization"])
-        self.assertEqual({"type": "image_generation"}, captured_body["tool_choice"])
-        self.assertEqual("image_generation", captured_body["tools"][0]["type"])
-        self.assertEqual("generate", captured_body["tools"][0]["action"])
-        self.assertEqual("gpt-image-2.5-sunburst", captured_body["tools"][0]["model"])
-        self.assertEqual("1024x1024", captured_body["tools"][0]["size"])
-        self.assertEqual("draw", captured_body["input"][0]["content"][0]["text"])
+        self.assertEqual("application/json", captured_headers["Accept"])
+        self.assertTrue(captured_headers["X-Codex-Image-Turn-Id"])
+        self.assertEqual(
+            {
+                "prompt": "draw",
+                "model": "gpt-image-2.5-sunburst",
+                "size": "1024x1024",
+                "quality": "auto",
+                "background": "opaque",
+            },
+            captured_body,
+        )
+        self.assertEqual("req_123", response.headers["X-Codex-Imagegen-Request-Id"])
+        self.assertEqual("gpt-image-2-codex", payload["model"])
+        self.assertEqual("gen_123", payload["data"][0]["generation_id"])
+        self.assertEqual({"detail": "test"}, payload["data"][0]["image_metadata"])
+        self.assertNotIn("safety_identifier", payload)
         self.assertEqual(1770000000, payload["created"])
         self.assertEqual("data:image/png;base64,aGVsbG8=", payload["data"][0]["url"])
         self.assertEqual("draw a tidy diagram", payload["data"][0]["revised_prompt"])
         self.assertEqual(10, payload["usage"]["total_tokens"])
-        self.assertEqual("gpt-image-2.5-sunburst", complete_meta["response_model"])
+        self.assertEqual("gpt-image-2-codex", complete_meta["response_model"])
+        self.assertEqual("openai_images", complete_meta["upstream_source_format"])
         self.assertEqual(10, complete_meta["total_tokens"])
         self.assertAlmostEqual(0.0002, complete_meta["estimated_cost_usd"])
         self.assertEqual({"image_tokens": 0, "text_tokens": 4}, complete_meta["input_tokens_details"])
@@ -1292,7 +1240,7 @@ class CodexProxyServiceTests(unittest.TestCase):
 
             def fake_post(url, headers=None, json=None, stream=None, timeout=None, **kwargs):
                 del headers, json, timeout, kwargs
-                self.assertEqual(CODEX_BACKEND_RESPONSES_URL, url)
+                self.assertEqual("https://chatgpt.com/backend-api/codex/images/generations", url)
                 self.assertTrue(stream)
                 return FakeHTTPResponse(
                     status_code=429,
@@ -1554,8 +1502,7 @@ class CodexProxyServiceTests(unittest.TestCase):
 
             class FakeOAuthSession:
                 def post(self, url, data=None, headers=None, timeout=None, proxies=None, verify=None, **kwargs):
-                    del headers, timeout, proxies, verify, kwargs
-                    refresh_requests.append({"url": url, "data": dict(data or {})})
+                    refresh_requests.append({"url": url, "json": kwargs.get("json"), "headers": headers})
                     return FakeHTTPResponse(
                         status_code=200,
                         body=b'{"access_token":"new-access","refresh_token":"refresh-new","expires_in":3600}',
@@ -1584,8 +1531,11 @@ class CodexProxyServiceTests(unittest.TestCase):
         self.assertEqual(200, status_code)
         self.assertIsNotNone(response)
         self.assertEqual(["Bearer old-access", "Bearer new-access"], captured_authorizations)
-        self.assertEqual("refresh_token", refresh_requests[0]["data"]["grant_type"])
-        self.assertEqual("refresh-old", refresh_requests[0]["data"]["refresh_token"])
+        self.assertEqual("application/json", refresh_requests[0]["headers"]["Content-Type"])
+        self.assertEqual("unauthorized_recovery", refresh_requests[0]["json"]["refresh_reason"])
+        self.assertNotIn("scope", refresh_requests[0]["json"])
+        self.assertEqual("refresh_token", refresh_requests[0]["json"]["grant_type"])
+        self.assertEqual("refresh-old", refresh_requests[0]["json"]["refresh_token"])
         self.assertEqual("new-access", next_payload["access_token"])
         self.assertEqual("refresh-new", next_payload["refresh_token"])
         self.assertEqual("success", auth_entries["codex-first.json"]["usage_status"])

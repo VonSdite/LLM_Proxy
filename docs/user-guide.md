@@ -206,6 +206,8 @@ SSH 默认使用“密码（可留空）”认证，密码留空时仅尝试免�
 | `POST /v1/chat/completions` | OpenAI Chat Completions 兼容接口 | `openai_chat` | Provider、Codex OAuth |
 | `POST /v1/responses` | OpenAI Responses / Codex 风格接口 | `openai_responses` | Provider、Codex OAuth |
 | `POST /v1/messages` | Claude Messages 兼容接口 | `claude_chat` | Provider、Codex OAuth |
+| `POST /v1/images/generations` | 独立图片生成 | `openai_images` | Codex OAuth、图片模型映射 |
+| `POST /v1/images/edits` | 图片编辑 | `openai_images` | Codex OAuth、图片模型映射 |
 | `GET /v1/models` | 返回当前已注册模型列表 | 不适用 | Provider、Codex OAuth |
 
 当 `/v1/responses` 使用 OpenAI Chat 上游时，`response.in_progress` 和 `response.failed` 事件的 `response` 对象包含 `output` 数组。流式和非流式响应在有 `usage` 时均提供 `input_tokens_details.cached_tokens` 与 `output_tokens_details.reasoning_tokens`，缺失的计数默认为 `0`。上游提供的缓存写入量保存在 `input_tokens_details.cache_write_tokens`。
@@ -239,7 +241,6 @@ OAuth 模型是一个例外：模型 ID 直接使用 OAuth 模型目录里的裸
 - `oauth.enabled`：是否允许 OAuth 模型参与新请求；管理页面与网络管理始终可用
 - `oauth.proxy`：OAuth 登录、Codex 配额查询和 OAuth 上游请求使用的代理地址，留空表示不使用代理
 - `oauth.verify_ssl`：OAuth 网络请求是否校验证书，默认 `false`
-- `oauth.responses_lite_compatibility_enabled`：将 Codex OAuth 的 Responses Lite 请求转换为标准 Responses，默认 `false`
 - `oauth.safe_desensitization_enabled`：是否对 OAuth 上游（Codex）请求启用安全脱敏，默认 `false`；效果与 Provider 的 `safe_desensitization_enabled` 一致
 
 内置服务支持在系统设置中热切换监听地址和端口，离开这组输入区域或按 Enter 自动保存。格式错误显示在对应字段下，无变化不提交。保存成功后弹窗展示新入口，确认后跳转；已有请求继续完成，登录会话保留。绑定失败时继续使用原监听。同端口地址冲突时可使用空闲端口切换。反向代理、容器端口映射和外部 WSGI 宿主的监听由部署方维护。
@@ -402,7 +403,7 @@ providers:
 
 ## OAuth 代理（Codex）
 
-OAuth 代理是独立于常规 Provider 的运行时能力。它不需要在 `providers[]` 中配置 API Key，而是通过 OAuth 登录生成本地认证文件，再把下游 OpenAI/Claude 兼容请求转换后转发到 Codex Responses 上游。管理页面提供 Codex 登录与配置。
+在 `/oauth` 页面管理 Codex 登录、认证文件和模型目录。代理从启用的账号中选择上游凭据，分别向 Codex Responses 和 Images 接口发送对话与图片请求。下游客户端的登录状态独立于代理账号。使用代理 API Key 时，Codex 客户端能否注册原生工具取决于本地认证方式、账号和模型能力。
 
 ### 1. 开启 OAuth 代理
 
@@ -415,31 +416,46 @@ oauth:
   proxy: ""
   verify_ssl: false
   safe_desensitization_enabled: false
-  responses_lite_compatibility_enabled: false
 ```
 
 `proxy_mode` 支持 `direct`、`system`、`custom`；只有 `custom` 会读取 `proxy`，但 `custom` 下 `proxy` 为空时会按直连执行。这里的 `proxy` 是服务端访问 OAuth token、配额查询和 OAuth 上游模型接口时使用的出站代理，不是下游客户端访问本服务的入口代理。认证文件未提供 `proxy_url` 时，`proxy_mode` 和 `proxy` 决定 Codex 配额查询的网络出口；`verify_ssl` 继续控制 HTTPS 证书校验。自定义代理 URL 中的账号密码会由系统规范化转义。旧配置缺少 `proxy_mode` 时，启动加载会按是否存在 `proxy` 自动回写为 `custom` 或 `direct`。`safe_desensitization_enabled` 开启后，经 OAuth 上游发出的请求体会先替换为请求级占位符，响应返回前恢复；也可以在 `/oauth` 的「网络管理」中切换。脱敏边界与已知漏报、误伤场景见「功能介绍 - 7. 安全脱敏」。
 
-#### Responses Lite 兼容模式
+#### 原生生图与独立图片接口
 
-在 `/oauth` 页面点击「模型目录」右侧的「网络管理」，打开「Responses Lite 兼容模式」。OAuth 关闭时，「网络管理」位于总开关旁。开关自动保存，对后续请求生效。Codex 客户端可使用内置模型目录。默认关闭时保留 Lite 协议。
+Codex 声明 `image_gen.imagegen` 或 Code Mode 的 `image_gen__imagegen` 时，代理保留客户端工具、Lite 标记和独立图片请求。客户端选择生成或编辑，并负责保存文件、向模型提供路径。官方 Codex 0.177.3 使用 `gpt-image-2` 发起图片请求，默认在客户端 `$CODEX_HOME/generated_images/` 下按线程保存。
 
-开启后，路由到 Codex OAuth 的 `POST /v1/responses` Lite 请求使用标准 Responses 协议转发。代理将输入中的工具声明合并到顶层 `tools`，保留工具调用和结果历史。普通 Responses、`/v1/responses/compact`、其他 Provider 和 Claude OAuth 保持各自的处理方式。
+| 请求 | 输入内容 | Codex 上游 |
+| --- | --- | --- |
+| `POST /v1/images/generations` | `prompt` 和图片参数 | `/backend-api/codex/images/generations` |
+| `POST /v1/images/edits` | `prompt`、1 至 5 张指定的参考图和图片参数 | `/backend-api/codex/images/edits` |
 
-代理按当前 OAuth 默认图片模型补齐 `image_generation`，保留客户端指定的图片模型。已有 `image_gen.imagegen` 函数、Free 账号或名称以 `spark` 结尾的模型跳过自动注入。实际可用性取决于上游账号和模型权限。协议转换可能影响缓存命中率和 Token 用量。
+- 独立图片请求使用非 Free 账号和图片模型目录，允许文本模型目录为空。使用客户端指定的图片模型或图片映射 ID，省略 `model` 时采用后台默认图片模型。内置默认值为 `gpt-image-2`。上游可把多个请求型号映射到 `gpt-image-2-codex`，响应和统计保留上游返回的模型名。
+- 两个接口均支持 JSON 和 multipart 表单。编辑请求通过 `images` 或 `image` 传入 `image_url`、`file_id` 对象或图片 URL，支持上传同名文件和 `image[]`、`images[]`。只传入明确指定的图片，不附带会话历史。默认 `size=auto`、`quality=auto`、`background=opaque`。
+- 默认返回 `data[].b64_json`，可用 `response_format=url` 获取内联 Data URL。上游返回完整 JSON。下游指定 `stream=true` 时，每张结果对应一个 `image_generation.completed` 或 `image_edit.completed` 事件，仅发送完成图。
+- `X-Codex-Active-Limit` 为 `image_gen` 或 `imagegen_premium` 的图片额度错误只影响本次图片调用，账号仍可处理文本请求。上游回报的图片请求 ID 通过 `X-Codex-Imagegen-Request-Id` 返回。
 
-**同机保存到项目**
+以下示例使用已登记的图片模型。启用 API Key 验证时，请同时提供代理 API Key。
 
-在同机 Codex 会话中使用兼容模式时，代理将完成的图片保存到当前项目的 `.codex/generated_images/<线程 ID>/<图片 ID>.<扩展名>`。Agent 可以使用项目相对路径读取原图。
+```json
+{
+  "model": "gpt-image-2",
+  "prompt": "白色背景上的青色叶片图标",
+  "size": "auto",
+  "quality": "auto"
+}
+```
 
-- 项目目录采用 Codex 在本机登记的会话工作目录。代理需要能读取客户端的 `CODEX_HOME`（默认 `~/.codex`），通过其中的 `state_<版本>.sqlite` 查询未归档线程的 `cwd`。会话未登记、项目目录无法确定或输出目录包含符号链接或目录联接时，仅转发图片。
-- 连接来源和解析后的客户端 IP 都需要为 `127.0.0.1` 或 `::1`。请求头 `Thread-Id` 需要与 `client_metadata.thread_id` 一致，`client_metadata.x-codex-installation-id` 需要匹配服务进程 Codex 主目录中的 `installation_id`。远程客户端仍通过响应接收图片。
-- 支持 PNG、JPEG、WebP 和 GIF，单张本地保存上限为 64 MiB。原图按会话保留，同名文件不会被覆盖。磁盘空间不足或目录不可写时，代理记录警告并继续转发原始响应。
-- 后续请求带有图片生成历史时，代理检查最近 8 个图片调用对应的文件，并在上游 `instructions` 中附加已保存文件的位置提示。提示仅包含项目相对路径。历史记录中的图片内容不会触发写入。
+#### 对话中的生图工具
+
+- Codex OAuth 的 Lite 请求保留 Lite 标记、`additional_tools` 和 `reasoning.context`，使用客户端声明的工具。客户端未注册原生生图工具时，可直接调用上面的 Images 接口。
+- 标准 `/v1/responses` 请求缺少客户端生图工具时，代理按默认图片模型补齐 `image_generation`。自动添加的工具使用 `action=generate`，客户端明确指定的动作和型号保持原值。Free 账号、名称以 `spark` 结尾的模型和空图片模型目录跳过自动添加。
+- 图片结果由客户端接收和保存。需要编辑指定参考图时，使用 `/v1/images/edits`。
+
+`/v1/responses` 和 `/v1/responses/compact` 支持 `Content-Encoding: zstd` 的单帧 JSON。压缩前后请求体各限 256 MiB，解压窗口上限 128 MiB。Python 3.12 和 3.13 使用依赖 `backports.zstd`，Python 3.14 及以上使用标准库。
 
 ### 2. 生成 OAuth 认证文件
 
-在 `/oauth` 页面点击“刷新授权链接”，用浏览器完成 Codex 登录后，将完整回调 URL 粘贴回页面提交。服务使用以下认证文件与目录：
+在 `/oauth` 页面点击「添加账号」→「生成授权链接」。浏览器完成 Codex 登录后，复制完整的 `http://127.0.0.1:1455/auth/callback` 回调 URL（含查询参数）并粘贴回页面提交。授权码通过 PKCE 交换，刷新令牌使用 JSON 请求。服务使用以下认证文件与目录。
 
 - `data/oauth/codex/*.json`：Codex 认证文件
 - `data/oauth/codex/models.json`：手动维护的 Codex 模型目录
@@ -476,7 +492,7 @@ curl http://127.0.0.1:8080/v1/responses \
 
 ### 4. Codex 运行时行为
 
-- 上游固定访问 `https://chatgpt.com/backend-api/codex/responses`
+- 上游根地址为 `https://chatgpt.com/backend-api/codex`。文本、压缩、图片生成和图片编辑分别使用 `/responses`、`/responses/compact`、`/images/generations` 和 `/images/edits`
 - 每次请求都会重新构建候选列表；默认按认证文件修改时间倒序排列，但最近一次真实请求成功的认证文件会被提升到候选首位
 - 候选筛选会跳过人工禁用、认证失败、持久化额度禁用中、token 刷新失败或缺少 `access_token` 的文件
 - 只要最近成功的认证文件仍通过筛选，后续请求会继续优先使用它；其它文件冷却结束不会抢回顺序
@@ -484,15 +500,15 @@ curl http://127.0.0.1:8080/v1/responses \
 - 手动配额刷新直接使用认证文件当前的 access token 查询 `wham/usage`，不触发 OAuth token 刷新
 - 手动刷新或额度到期自动刷新认证文件时，同时查询 `wham/usage` 和 `wham/rate-limit-reset-credits`；页面加载不请求重置卡
 - 认证文件包含 `proxy_url` 时，手动配额刷新优先使用该账号代理；其后使用全局 OAuth 代理设置
-- 数据面请求前如果 access token 已过期且存在 refresh token，会自动刷新认证文件
+- 持有 refresh token 时，已过期的 access token 会在数据面请求前刷新。代理对实际使用的账号检查 JWT 的 `exp`，在到期前 5 分钟内尝试提前刷新。缺少 `exp` 时参考认证文件的到期时间和 8 天刷新周期。提前刷新失败且现有令牌仍有效时可继续使用
 - 认证文件进入新的粘滞使用段时先查询一次配额并建立统计基线；同一使用段内的后续请求继续使用当前账号，配额查询失败时模型请求继续执行，确认额度耗尽时选择下一个账号
-- 如果某个账号真实返回 `429 usage_limit_reached`，系统会只冷却当前认证文件，并在同一次请求里继续尝试下一个候选
+- 收到共享额度 `429 usage_limit_reached` 时，系统冷却当前认证文件并继续尝试下一个候选。图片专属额度错误保留文本请求能力
 - 冷却时间优先使用上游 `Retry-After`，其次使用响应体里的 `resets_in_seconds` / `resets_at`；都没有时默认 60 秒，最少 1 秒
 - 额度快照显示窗口耗尽时，认证文件等待全部已耗尽 Codex 窗口到达 `reset_at`；没有 `reset_at` 时保留已有冷却或回退到 60 秒
 - 额度禁用截止时间保存在 `data/oauth/codex/.state/auth_files.json`；服务重启后继续生效，到达截止时间后下一次构建候选列表会自动解除
 - 所有可调度账号都处于额度禁用时，Codex 代理返回 `429 codex_quota_exhausted` 和最早恢复账号的 `Retry-After`；模型映射目标使用该时间保持冷却
 - Codex 账号准备按认证文件分别串行，不同账号可以并行查询配额；等待配额刷新时共享状态锁保持释放。较晚完成的成功请求和早于额度耗尽标记开始的配额查询，保持仍有效的冷却
-- OAuth token 交换、token 刷新、配额及重置卡控制请求使用 30 秒总截止时间，包含代理风险确认与重试；网络等待协作让出执行权
+- Codex 令牌刷新使用 45 秒总截止时间，授权码交换、配额及重置卡控制请求使用 30 秒总截止时间。截止时间包含代理风险确认与重试
 - 主动或后台配额刷新确认一个已启用账号的全部 Codex 额度窗口均有剩余额度时，会清掉该认证文件的持久化额度禁用，并立即解除模型映射中由 `codex_quota_exhausted` 产生的目标冷却；5 小时窗口恢复但 7 天窗口仍耗尽时保持禁用
 - 请求成功后，如果当前使用的认证文件已有配额快照，且 Codex 窗口 `reset_at` 已经过期，会最佳努力刷新这个文件的前端配额快照；刷新失败不会影响本次模型响应
 - 遇到代理风险确认页时，会自动确认一次并重试原请求；自动确认失败或重试后仍被拦截时，向下游返回 `proxy_warning_required` 和确认 URL

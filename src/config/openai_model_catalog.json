@@ -20,7 +20,7 @@
       "gpt-image-2.5-flare",
       "gpt-image-2"
     ],
-    "default_image_model": "gpt-image-2.5-sunburst"
+    "default_image_model": "gpt-image-2"
   },
   "pricing": {
     "source": "https://developers.openai.com/api/docs/pricing/",

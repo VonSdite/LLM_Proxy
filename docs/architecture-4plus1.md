@@ -255,7 +255,7 @@ decoder
   - 暴露 Codex / Claude OAuth 登录、回调提交、认证文件列表、启停、JSON/ZIP 导入、ZIP 导出、归档删除与 Codex 配额刷新接口
   - 暴露 Codex 文本模型、图片模型、默认图片模型和添加内置模型目录接口
 - `CodexOAuthService`
-  - 生成 Codex OAuth PKCE 授权链接
+  - 生成 Codex OAuth PKCE 授权链接，使用本机回调地址、S256 和客户端来源标识。授权码通过表单提交，令牌刷新使用 JSON 并区分到期刷新和认证错误恢复
   - 使用回调 URL 换取 token 并写入本地认证文件
   - 导入认证文件时支持多 JSON 和多 ZIP，逐个校验合法内容后写入
   - 导出选中认证文件时始终打包为 ZIP
@@ -285,9 +285,9 @@ decoder
 - `CodexProxyService`
   - 代理下游直接使用的 Codex 普通模型名
   - 使用 `data/oauth/codex/*.json` 中的 OAuth access token 请求 Codex backend
-  - 通过 HTTP Responses / SSE 处理原生 Codex 请求，透传轮次、窗口和线程请求头，默认透传 Responses-Lite 请求头，上游认证头来自候选 OAuth 账号
-  - `oauth.responses_lite_compatibility_enabled` 默认关闭。开启时，普通 Responses 入口按请求头或客户端元数据识别 Lite 请求，在选择账号前调用 `src/translators/codex_responses_lite.py`，清理两处 Lite 标记及 `reasoning.context=all_turns`，将 `input` 中的 `additional_tools` 声明合并到顶层 `tools`。账号重试复用转换结果，按当前候选账号判断生图能力。压缩入口保留独立处理链路。
-  - `CodexLocalImages` 仅处理同机 Lite 转换请求。代理核对连接地址、客户端 IP、线程和安装标识，在原生线程池内以只读模式查询本机 Codex 状态库 `threads.cwd`，将上游完成的图片保存到该项目的 `.codex/generated_images/<线程 ID>/`。目录仅取自未归档线程的本地记录。流式和非流式响应均保留原始结果，保存失败只记录警告。请求内按图片 ID 去重，后续轮次按历史 ID 查找已有文件并向上游附加项目相对路径。
+  - 通过 HTTP Responses / SSE 处理原生 Codex 请求，透传轮次、窗口、线程和流排除字段，保留客户端的并行工具选项、加密输出和 Lite 标记。客户端为已识别的 Codex 工具时保留其 User-Agent，其他请求使用代理版本标识。上游认证头来自候选 OAuth 账号
+  - `src/presentation/codex_request.py` 在客户端鉴权后解码 Responses 和 Compact 请求中的单帧 Zstandard JSON。解码使用原生线程池，限制传输和解压大小各 256 MiB、窗口 128 MiB，向上游转发 JSON 时清除压缩标记
+  - `src/translators/codex_images.py` 识别顶层和 `additional_tools` 中的客户端生图工具，包括命名空间、独立函数及 Code Mode 的 `exec` 声明。Lite 请求保留协议标记、工具声明位置和推理上下文，工具执行和图片保存由客户端负责。
   - 会话标识优先采用 `prompt_cache_key`，其后采用 `Session-Id`、`Session_id`、`Thread-Id` 或 Claude metadata 中的 session；缺少标识时为当前请求生成 UUID，账号切换和认证重试复用同一标识
   - 上游 `prompt_cache_key`、`Session-Id` 和 `Session_id` 使用同一会话标识，`X-Codex-Routing-Hint` 采用最终上游模型和服务档位
   - `service_tier=fast` 规范化为 `priority`，同时支持 `ultrafast`；保留搜索来源 include 和 `stream_options.reasoning_summary_delivery`
@@ -303,8 +303,9 @@ decoder
   - 推理缓存采用进程内有界 LRU，保留一小时，最多 512 项和 8 MiB，单项最多 1 MiB；服务重启后缓存清空
   - 上游明确拒绝推理密文或签名时，清除对应范围缓存并在同一账号上重试一次，仅移除 reasoning 历史；脱敏处理保留签名密文及关联 ID
   - `/v1/responses/compact` 使用独立的 JSON 请求与返回窗口，保留上游完整 output，复用鉴权、模型权限、额度检查、认证刷新、账号切换及用量日志；模型映射仅选择具备 Codex OAuth 压缩能力的目标
-  - 按默认图片模型为普通 Codex 请求补齐 `image_generation` 工具配置
-  - 将 OpenAI Images 兼容请求包装成 Codex `image_generation` 工具调用
+  - 标准 Responses 请求缺少客户端生图工具时，代理按默认图片模型补齐 `image_generation`，自动添加的工具使用 `action=generate`，保留已有工具的显式动作和模型。Free、Spark 或没有图片模型时跳过自动注入
+  - `src/translators/codex_images.py` 规范化图片请求、文件引用和返回数据。生成与编辑使用独立 Images 端点及非 Free 账号，透传图片轮次、轮次元数据和上游图片请求 ID
+  - 图片专属额度 `image_gen` 和 `imagegen_premium` 的错误携带重置时间和窗口信息，保留文本账号可用性。共享额度按账号冷却
   - 遇到账号配额耗尽时持久化额度禁用截止时间、刷新该认证文件配额快照并尝试下一个账号；全部账号额度禁用时向模型映射传播最早恢复时间
   - 完成回调携带最终认证文件名和稳定账号 ID，并按实际响应模型优先计算请求发生时的 API 美元等价费用
   - 将每个认证文件最近一次数据面成功或失败结果写回 OAuth 状态
@@ -488,7 +489,7 @@ OAuth 模型是数据平面的例外路由：
 - `/v1/models` 对 Codex OAuth 图片模型暴露 `target_formats=["openai_images"]` 与 `capabilities=["image_generation"]`
 - `/v1/models` 对 Claude OAuth 暴露普通模型名，`provider_name` 固定为 `claude`
 - Codex OAuth 代理复用 translator registry，把下游 `openai_chat` / `openai_responses` / `claude_chat` 转成 Codex backend 的 Responses 请求
-- Codex OAuth 图片代理把 `/v1/images/generations` 和 `/v1/images/edits` 包装成 Codex backend Responses `image_generation` 工具调用
+- Codex OAuth 图片请求分别转发到 `/backend-api/codex/images/generations` 和 `/backend-api/codex/images/edits`，使用 `openai_images` 协议记录实际请求与响应型号
 - Claude OAuth 代理复用 translator registry，把下游 `openai_chat` / `openai_responses` / `claude_chat` 转成 Anthropic Messages 请求
 
 `OPTIONS /v1/*` 由表现层 CORS 钩子直接返回 `204`，用于支持浏览器、Obsidian 插件等第三方应用的跨域预检，不进入 provider lookup、白名单校验或上游代理链路。实际 `/v1/*` 响应也会附加 CORS 响应头；后台 `/api/*` 和管理页面不开放跨域。
@@ -657,8 +658,8 @@ OAuth 模型是数据平面的例外路由：
   - 在 `data/oauth/claude/.state/auth_files.json` 持久化认证文件人工禁用状态、最近一次模型代理状态与最近成功认证文件
 - `CodexProxyService`
   - 每次 Codex 数据面请求读取当前 `oauth.proxy_mode`、`oauth.proxy` 与 `oauth.verify_ssl`
-  - 普通 Codex 数据面请求按模型、账号计划、responses-lite 标记和默认图片模型决定是否携带 `image_generation` 工具
-  - OpenAI Images 数据面请求固定使用 Codex OAuth 文本模型作为主请求模型，并用图片模型作为 `image_generation` 工具模型
+  - 标准 Responses 请求按客户端工具、模型、账号计划和默认图片模型决定是否补齐 `image_generation` 工具
+  - 独立 Images 请求直接使用指定或默认的图片模型，允许文本模型目录为空，按返回的图片模型和用量更新统计
   - 使用内置日期化价格快照按响应模型优先估算单次 API 美元等价费用；未知模型或不完整 Token 用量不产生费用值
   - 当前价格快照日期为 `2026-12-13`，数据源为 OpenAI 官方 API 价格表，内置数据位于 `src/config/openai_model_catalog.json`
 - `ClaudeProxyService`
@@ -1090,12 +1091,13 @@ Claude OAuth management API
 - 同名 OAuth 登录和认证文件导入会更新认证内容并保留人工禁用状态；只有显式启用或删除文件会清除该禁用约束
 - Codex 文本模型 ID 由用户在 OAuth 页面维护，初始目录包含项目内置常用 Codex 文本模型 ID
 - Codex 图片模型 ID 由用户在 OAuth 页面维护，初始目录包含项目内置常用 Codex 图片模型 ID
-- Codex 图片默认模型由用户在 OAuth 页面对应图片模型项中设置；当前默认值优先使用内置默认图片模型，目录中不存在时使用图片模型目录第一项
+- Codex 图片默认模型由用户在 OAuth 页面对应图片模型项中设置；先使用目录中有效的用户默认值，再使用内置默认图片模型 `gpt-image-2`，目录中不存在时使用图片模型目录第一项
 - Codex 文本模型和图片模型都支持添加内置模型；添加操作只追加缺失的项目内置模型 ID，不删除用户自行添加的模型 ID
 - Claude 模型 ID 通过 `/api/oauth/claude/models` 接口维护，默认列表为空
 - OAuth 页面提供 `router-for-me/models` 仓库的 `models.json` 与 `https://models.router-for.me/models.json` 作为外部参考链接，不自动拉取
 - Codex 查询配额时直接使用认证文件当前的 access token，不执行 token 刷新或认证失败后的刷新重试
 - Codex 配额查询的代理优先级为认证文件 `proxy_url`、全局 OAuth 代理设置、直连
+- Codex 访问令牌优先采用 JWT 的 `exp`，其次使用令牌响应的 `expires_in`，缺少两者时使用 8 天刷新周期。实际选中的账号在 JWT 到期前 5 分钟内提前刷新，锁内重读凭据。缺少 JWT 到期时间时按已存到期时间和最近刷新时间调度
 - Codex 数据面请求遇到 401 或认证类错误时，如果认证文件存在 refresh token，会先刷新认证文件并使用当前认证文件重试一次
 - Codex access token 过期和认证失败后的刷新共用单账号进程内锁；锁内重读认证文件，其他请求已更新有效 token 时直接复用；认证失败刷新携带本次被拒绝的 access token，当前 token 与它相同时执行交换
 - Codex 各账号分别维护 token 刷新锁，不同账号的 token 交换可以并行执行；token 刷新锁与额度查询锁分别维护
@@ -1105,7 +1107,7 @@ Claude OAuth management API
 - 禁用状态作用于后续候选列表构建；已经选中或已经发往上游的请求继续完成
 - 同一个认证文件的配额刷新使用单账号锁；手动及后台重复刷新非阻塞返回跳过结果，请求首次准备可以协作等待。账号准备使用单账号准备锁，等待配额锁和网络期间保持共享状态锁释放；其他账号可以独立准备
 - Codex 额度耗尽和人工重置维护进程内版本号，配额查询记录开始版本，旧查询结果不能覆盖查询期间产生的新冷却；数据面成功保留仍有效的冷却。恢复回调在配额锁释放后执行
-- Codex / Claude token 交换、刷新、配额与重置卡请求使用 30 秒总截止时间，包含代理风险确认与重试
+- Codex 令牌刷新总截止时间为 45 秒。授权码交换、配额、重置卡和 Claude OAuth 令牌请求的总截止时间为 30 秒，包含代理风险确认与重试
 - Codex 认证文件的 `reset-quota` 会清除本地配额快照、配额错误和持久化额度禁用；该操作不重置 OpenAI / ChatGPT 上游真实额度，也不清除认证失败状态
 - 如果认证文件 access token 已过期且缺少 refresh token，请求候选筛选不会直接跳过；系统会先用当前 access token 尝试请求一次，再按上游返回的认证、配额或其他错误决定后续状态
 - Codex 配额后台刷新任务随应用启动，第一轮在启动后 1 小时触发；每轮刷新所有未标记为认证失败、类型合法且包含 access token 的 Codex 认证文件，每个文件之间间隔 10 秒
@@ -1525,7 +1527,7 @@ flowchart LR
 - [src/services/oauth_auth_file_archive.py](../src/services/oauth_auth_file_archive.py)
   - OAuth 认证文件 ZIP 导出、JSON/ZIP 导入展开与删除归档移动
 - [src/services/codex_proxy_service.py](../src/services/codex_proxy_service.py)
-  - Codex OAuth 数据面代理、账号配额切换、`image_generation` 工具补齐与 OpenAI Images 兼容桥接
+  - Codex OAuth 数据面代理、账号配额切换、原生 Lite 转发及独立 Images 转发
 - [src/services/claude_proxy_service.py](../src/services/claude_proxy_service.py)
   - Claude OAuth 数据面代理与账号切换
 - [src/presentation/oauth_controller.py](../src/presentation/oauth_controller.py)
@@ -1700,18 +1702,17 @@ sequenceDiagram
     Client->>Controller: POST Chat / Responses / Messages model=gpt-5-codex
     Controller->>Controller: Provider 未命中后查 Codex 模型目录
     Controller->>CodexProxy: proxy_request()
-    opt Responses Lite 请求且启用兼容模式
-        CodexProxy->>CodexProxy: 清理 Lite 标记和推理上下文参数，合并工具声明
-        opt 本机 Codex 线程和安装标识匹配
-            CodexProxy->>CodexLocalImages: 从本地线程记录定位项目，按历史图片 ID 附加相对路径
-        end
-    end
     CodexProxy->>CodexOAuth: iter_auth_candidates_for_model()
     CodexOAuth->>CodexOAuth: 过滤人工禁用/认证失败/额度禁用文件，并优先最近成功认证文件
     Note over CodexOAuth: 过期 token 刷新取得单账号锁后重读凭据，复用已更新的有效 token
     CodexProxy->>CodexOAuth: prepare_auth_candidate_for_use()
     Note over CodexOAuth: 单账号准备锁覆盖一次准备；等待额度锁与网络时释放共享状态锁
     CodexProxy->>CodexProxy: 转换协议、规范化 schema 与标识、解码 Codex 思考载体
+    alt 原生 Lite 请求
+        CodexProxy->>CodexProxy: 保留 Lite 标记、工具声明和推理上下文
+    else 标准 Responses 请求且缺少客户端生图工具
+        CodexProxy->>CodexProxy: 按账号与模型能力补齐生图工具
+    end
     CodexProxy->>ReasoningCache: 按调用方、账号和模型匹配完整历史前缀
     ReasoningCache-->>CodexProxy: 补齐缺失的推理项
     Note over CodexProxy: 跨协议工具图片和文件使用原生 function_call_output.output 内容块
@@ -1725,7 +1726,10 @@ sequenceDiagram
             CodexProxy-->>Controller: proxy_warning_required + confirmation_url
             Controller-->>Client: error response
         end
-    else 账号配额耗尽
+    else 图片专项额度耗尽
+        ChatGPT-->>CodexProxy: 429 和图片专项限额标记
+        CodexProxy->>CodexOAuth: 记录图片限额，保留文本调度
+    else 账号共享配额耗尽
         ChatGPT-->>CodexProxy: 429 usage_limit_reached
         CodexProxy->>CodexOAuth: 持久化 quota_cooldown_until
         CodexProxy->>CodexOAuth: record_auth_file_failure()
@@ -1759,9 +1763,6 @@ sequenceDiagram
         CodexProxy->>CodexOAuth: record_auth_file_failure()
         CodexProxy->>CodexProxy: 下一候选认证文件重新进入请求、转换、编码与首块预取
     else 下游流已提交
-        opt 同机 Lite 生图返回完成的图片
-            CodexProxy->>CodexLocalImages: 按项目和线程保存原图，失败时保留原始响应
-        end
         CodexProxy-->>Controller: 下游协议响应 + prefetched bytes
         Controller-->>Client: first stream chunk
         alt response.completed / response.done
@@ -1821,7 +1822,7 @@ sequenceDiagram
     Note over Client: 后续 Responses 请求使用完整 output 作为历史窗口
 ```
 
-### 6.3 OpenAI Images Downstream -> Codex Image Generation Tool
+### 6.3 OpenAI Images Downstream -> Codex Images
 
 ```mermaid
 sequenceDiagram
@@ -1831,22 +1832,25 @@ sequenceDiagram
     participant CodexProxy
     participant ChatGPT
 
-    Client->>Controller: POST /v1/images/generations
-    Controller->>Controller: 读取 JSON 或 multipart 请求体
-    Controller->>Controller: 缺少 model 时使用 Codex 默认图片模型
-    Controller->>Controller: 校验白名单、API Key、图片模型权限和 token 上限
-    Controller->>CodexOAuth: iter_auth_candidates_for_model(main_text_model)
-    CodexOAuth->>CodexOAuth: 过滤 free plan、人工禁用、认证失败和冷却文件
-    Controller->>CodexProxy: proxy_image_request(action=generate)
-    CodexProxy->>CodexProxy: 构造 Responses 请求与 image_generation 工具配置
-    CodexProxy->>ChatGPT: POST /backend-api/codex/responses
-    ChatGPT-->>CodexProxy: image_generation_call result or stream events
+    Client->>Controller: POST /v1/images/generations 或 /v1/images/edits
+    Controller->>Controller: 校验白名单和 API Key，读取 JSON 或 multipart
+    Controller->>Controller: 解析模型和映射，校验权限、用量与并发
+    Controller->>CodexProxy: proxy_image_request(action)
+    CodexProxy->>CodexProxy: 准备图片参数，编辑时校验 1 至 5 张参考图
+    CodexProxy->>CodexOAuth: iter_image_auth_candidates()
+    CodexOAuth-->>CodexProxy: 非 Free、已启用且可用的账号
+    alt 新建图片
+        CodexProxy->>ChatGPT: POST /backend-api/codex/images/generations
+    else 编辑图片
+        CodexProxy->>ChatGPT: POST /backend-api/codex/images/edits
+    end
+    ChatGPT-->>CodexProxy: Images JSON，包含 data、model 和 usage
     alt 非流式
-        CodexProxy-->>Controller: OpenAI Images JSON data
-        Controller-->>Client: b64_json or data URL
-    else 流式
-        CodexProxy-->>Controller: image_generation partial/completed SSE
-        Controller-->>Client: OpenAI Images compatible SSE
+        CodexProxy-->>Controller: JSON 图片、元数据与上游回报型号
+        Controller-->>Client: b64_json 或内联 Data URL
+    else 下游要求流式
+        CodexProxy-->>Controller: 每张图片一个 completed 事件
+        Controller-->>Client: OpenAI Images SSE
     end
     CodexProxy->>CodexOAuth: record_auth_file_success()
     opt 主动用量刷新限频已到
@@ -1856,7 +1860,7 @@ sequenceDiagram
     end
 ```
 
-`/v1/images/edits` 使用同一链路，并把上传文件或请求中的图片 URL 作为 `input_image` 内容传给 Codex `image_generation` 工具。
+编辑请求按原顺序将上传文件、图片 URL 或文件 ID 放入 `images`。生成和编辑均不发送对话历史。客户端在原生工具成功后自行保存图片并将路径返回模型。
 
 ### 6.4 Claude Downstream -> OpenAI Chat Upstream
 

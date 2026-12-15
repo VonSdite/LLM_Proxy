@@ -30,6 +30,7 @@ from ..config.openai_model_catalog import (
     DEFAULT_CODEX_IMAGE_MODEL_IDS,
     DEFAULT_CODEX_MODEL_IDS,
 )
+from ..utils.app_version import get_app_version
 from ..utils.blocking_io import blocking_io, run_blocking
 from ..utils.local_time import format_local_datetime
 from ..utils.net import (
@@ -54,13 +55,16 @@ if TYPE_CHECKING:
 CODEX_AUTH_URL = "https://auth.openai.com/oauth/authorize"
 CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
-CODEX_REDIRECT_URI = "http://localhost:1455/auth/callback"
-CODEX_SCOPE = "openid email profile offline_access"
+CODEX_REDIRECT_URI = "http://127.0.0.1:1455/auth/callback"
+CODEX_SCOPE = "openid profile email offline_access"
+CODEX_ORIGINATOR = "codex_cli_rs"
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CODEX_RESET_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 CODEX_RESET_CREDIT_CONSUME_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
-CODEX_USER_AGENT = "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)"
-CODEX_QUOTA_USER_AGENT = "codex_cli_rs/0.76.0 (Debian 13.0.0; x86_64) WindowsTerminal"
+CODEX_USER_AGENT = f"llm-proxy/{get_app_version()}"
+CODEX_QUOTA_USER_AGENT = CODEX_USER_AGENT
+CODEX_ACCESS_TOKEN_REFRESH_WINDOW = timedelta(minutes=5)
+CODEX_SCHEDULED_REFRESH_INTERVAL = timedelta(days=8)
 CODEX_QUOTA_AUTO_REFRESH_INTERVAL_SECONDS = 60 * 60
 CODEX_QUOTA_AUTO_REFRESH_FILE_DELAY_SECONDS = 10
 CODEX_USAGE_RESET_DROP_PERCENT = 1.0
@@ -163,7 +167,7 @@ class CodexOAuthService:
             "state": state,
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
-            "prompt": "login",
+            "originator": CODEX_ORIGINATOR,
             "id_token_add_organizations": "true",
             "codex_cli_simplified_flow": "true",
         }
@@ -205,8 +209,7 @@ class CodexOAuthService:
             raise ValueError("Codex token storage missing account information")
         account_id = str(auth_info.get("chatgpt_account_id") or "").strip()
         plan_type = str(auth_info.get("chatgpt_plan_type") or "").strip()
-        expires_in = int(token_data.get("expires_in") or 0)
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(expires_in, 0))
+        expires_at = self._token_expiration(token_data)
         auth_payload = {
             "type": "codex",
             "id_token": token_data.get("id_token") or "",
@@ -577,10 +580,9 @@ class CodexOAuthService:
             return DEFAULT_CODEX_IMAGE_MODEL_ID
         return model_ids[0]
 
-    def get_image_generation_main_model(self) -> str:
-        """返回驱动 Codex 图片工具调用的文本模型。"""
-        model_ids = self._load_model_ids()
-        return model_ids[0] if model_ids else ""
+    def iter_image_auth_candidates(self) -> list[CodexAuthCandidate]:
+        """独立 Images 端点复用账号调度，不依赖文本模型目录。"""
+        return self._available_auth_candidates(images_only=True)
 
     def iter_auth_candidates_for_model(self, model_name: str) -> list[CodexAuthCandidate]:
         """按填满一个账号再使用下一个账号的策略返回认证候选。"""
@@ -591,6 +593,9 @@ class CodexOAuthService:
         if normalized_model not in set(self._load_model_ids()):
             return []
 
+        return self._available_auth_candidates()
+
+    def _available_auth_candidates(self, *, images_only: bool = False) -> list[CodexAuthCandidate]:
         candidates: list[CodexAuthCandidate] = []
         self._purge_quota_cooldowns()
         state = self._load_auth_file_state()
@@ -606,14 +611,25 @@ class CodexOAuthService:
             self._sync_quota_cooldown_from_state(path.name, file_state)
             if self._is_quota_cooling_down(path.name):
                 continue
-            candidate = self._build_auth_candidate(path)
-            if candidate is None:
+            candidate = self._build_auth_candidate(path, images_only=images_only)
+            if candidate is None or (images_only and candidate.plan_type == "free"):
                 continue
             candidates.append(candidate)
         return self._prioritize_last_success_candidate(candidates, state)
 
     def prepare_auth_candidate_for_use(self, candidate: CodexAuthCandidate) -> CodexAuthCandidate | None:
-        """认证文件进入当前粘滞使用段时刷新一次配额并建立统计基线。"""
+        """仅对实际使用的候选提前续期，并在进入粘滞使用段时建立统计基线。"""
+        if candidate.payload.get("refresh_token") and self._proactive_refresh_reason(candidate.payload):
+            try:
+                payload = self._refresh_auth_file(candidate.path)
+                candidate = self._candidate_from_payload(candidate.path, payload)
+            except (ValueError, OSError, requests.RequestException) as exc:
+                # 提前刷新失败时，尚未过期的凭据仍可完成请求。
+                self._logger.warning(
+                    "Codex proactive token refresh failed: file=%s error=%s", candidate.name, type(exc).__name__
+                )
+                if self._is_auth_payload_expired(candidate.payload):
+                    return None
         if self._log_repository is None:
             return candidate
         with self._candidate_state_lock:
@@ -822,18 +838,7 @@ class CodexOAuthService:
             auth_file,
             failed_access_token=failed_access_token,
         )
-        access_token = str(refreshed_payload.get("access_token") or "").strip()
-        if not access_token:
-            raise ValueError("Token refresh response missing access_token")
-        return CodexAuthCandidate(
-            name=auth_file.name,
-            path=auth_file,
-            access_token=access_token,
-            account_id=self._resolve_chatgpt_account_id(refreshed_payload),
-            email=str(refreshed_payload.get("email") or "").strip(),
-            plan_type=self._normalize_codex_plan_type(refreshed_payload.get("plan_type")),
-            payload=refreshed_payload,
-        )
+        return self._candidate_from_payload(auth_file, refreshed_payload)
 
     def get_auth_file_quota(self, name: str) -> dict[str, Any]:
         """查询指定认证文件的 Codex 使用配额。"""
@@ -1209,6 +1214,7 @@ class CodexOAuthService:
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
             "User-Agent": CODEX_QUOTA_USER_AGENT,
+            "Originator": CODEX_ORIGINATOR,
         }
         account_id = self._resolve_chatgpt_account_id(payload)
         if account_id:
@@ -2030,13 +2036,15 @@ class CodexOAuthService:
             normalized.append(model_id)
         return normalized
 
-    def _build_auth_candidate(self, path: Path) -> CodexAuthCandidate | None:
+    def _build_auth_candidate(self, path: Path, *, images_only: bool = False) -> CodexAuthCandidate | None:
         try:
             payload = self._read_auth_file(path)
         except Exception as exc:
             self._logger.warning("Codex auth file ignored: file=%s error=%s", path.name, exc)
             return None
 
+        if images_only and self._normalize_codex_plan_type(payload.get("plan_type")) == "free":
+            return None
         if self._is_auth_payload_expired(payload):
             refresh_token = str(payload.get("refresh_token") or "").strip()
             if refresh_token:
@@ -2052,8 +2060,7 @@ class CodexOAuthService:
                     )
                     return None
 
-        access_token = str(payload.get("access_token") or "").strip()
-        if not access_token:
+        if not str(payload.get("access_token") or "").strip():
             self.record_auth_file_failure(
                 path.name,
                 "Auth file does not contain access_token",
@@ -2062,6 +2069,12 @@ class CodexOAuthService:
             )
             return None
 
+        return self._candidate_from_payload(path, payload)
+
+    def _candidate_from_payload(self, path: Path, payload: dict[str, Any]) -> CodexAuthCandidate:
+        access_token = str(payload.get("access_token") or "").strip()
+        if not access_token:
+            raise ValueError("Token refresh response missing access_token")
         return CodexAuthCandidate(
             name=path.name,
             path=path,
@@ -2205,7 +2218,7 @@ class CodexOAuthService:
             timeout=30,
         )
         if response.status_code != 200:
-            raise ValueError(f"Token exchange failed with status {response.status_code}: {response.text}")
+            raise self._token_endpoint_error("exchange", response)
         payload = response.json()
         if not isinstance(payload, dict):
             raise ValueError("Token response must be a JSON object")
@@ -2232,12 +2245,47 @@ class CodexOAuthService:
         with self._get_token_refresh_lock(auth_file.name):
             current_payload = self._read_auth_file(auth_file)
             access_token = str(current_payload.get("access_token") or "").strip()
-            if access_token and not self._is_auth_payload_expired(current_payload):
-                if failed_access_token is None or access_token != failed_access_token:
+            if failed_access_token is not None:
+                if (
+                    access_token
+                    and access_token != failed_access_token
+                    and not self._is_auth_payload_expired(current_payload)
+                ):
                     return current_payload
-            return self._request_auth_file_token_refresh(auth_file, current_payload)
+                reason = "unauthorized_recovery"
+            else:
+                reason = self._proactive_refresh_reason(current_payload)
+                if access_token and reason is None:
+                    return current_payload
+            return self._request_auth_file_token_refresh(
+                auth_file, current_payload, reason=reason or "proactive_expiry"
+            )
 
-    def _request_auth_file_token_refresh(self, auth_file: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _token_endpoint_error(operation: str, response: requests.Response) -> ValueError:
+        """仅记录已知错误码，避免认证端点将凭据回显到界面、状态文件或日志。"""
+        message = f"Token {operation} failed with status {response.status_code}"
+        try:
+            payload = response.json()
+        except ValueError:
+            return ValueError(message)
+        error = payload.get("error") if isinstance(payload, dict) else None
+        code = error.get("code") if isinstance(error, dict) else error
+        if isinstance(code, str) and code in {
+            "invalid_grant",
+            "invalid_client",
+            "invalid_request",
+            "refresh_token_expired",
+            "refresh_token_reused",
+            "refresh_token_invalidated",
+            "access_denied",
+        }:
+            message += f": {code}"
+        return ValueError(message)
+
+    def _request_auth_file_token_refresh(
+        self, auth_file: Path, payload: dict[str, Any], *, reason: str
+    ) -> dict[str, Any]:
         """使用锁内读取的 refresh token 交换并保存新的认证凭据。"""
         refresh_token = str(payload.get("refresh_token") or "").strip()
         if not refresh_token:
@@ -2245,27 +2293,28 @@ class CodexOAuthService:
         response = self._request_with_proxy_warning_retry(
             "POST",
             CODEX_TOKEN_URL,
-            data={
+            json={
                 "client_id": CODEX_CLIENT_ID,
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
-                "scope": "openid profile email",
+                "refresh_reason": reason,
             },
             headers={
-                "Content-Type": "application/x-www-form-urlencoded",
+                "Content-Type": "application/json",
                 "Accept": "application/json",
             },
-            timeout=30,
+            timeout=45,
         )
         if response.status_code != 200:
-            raise ValueError(f"Token refresh failed with status {response.status_code}: {response.text}")
+            raise self._token_endpoint_error("refresh", response)
         token_data = response.json()
         if not isinstance(token_data, dict):
             raise ValueError("Refresh response must be a JSON object")
+        if not isinstance(token_data.get("access_token"), str) or not token_data["access_token"].strip():
+            raise ValueError("Token refresh response missing access_token")
 
-        expires_in = int(token_data.get("expires_in") or 0)
         next_payload = dict(payload)
-        next_payload["access_token"] = token_data.get("access_token") or payload.get("access_token") or ""
+        next_payload["access_token"] = token_data["access_token"]
         next_payload["refresh_token"] = token_data.get("refresh_token") or refresh_token
         next_payload["id_token"] = token_data.get("id_token") or payload.get("id_token") or ""
         claims = self._parse_jwt_claims(str(next_payload.get("id_token") or ""))
@@ -2275,9 +2324,7 @@ class CodexOAuthService:
         next_payload["account_id"] = auth_info.get("chatgpt_account_id") or payload.get("account_id") or ""
         next_payload["email"] = claims.get("email") or payload.get("email") or ""
         next_payload["plan_type"] = auth_info.get("chatgpt_plan_type") or payload.get("plan_type") or ""
-        next_payload["expired"] = self._format_datetime(
-            datetime.now(timezone.utc) + timedelta(seconds=max(expires_in, 0))
-        )
+        next_payload["expired"] = self._format_datetime(self._token_expiration(token_data))
         next_payload["last_refresh"] = self._format_datetime(datetime.now(timezone.utc))
         self._write_json_file(auth_file, next_payload)
         self._clear_auth_file_auth_failure(auth_file.name)
@@ -2327,7 +2374,8 @@ class CodexOAuthService:
             raise ValueError(f"Unsupported OAuth request method: {method}")
 
         try:
-            with Timeout(30, requests.exceptions.Timeout("OAuth request deadline exceeded")):
+            deadline = 45 if url == CODEX_TOKEN_URL and kwargs.get("json") else 30
+            with Timeout(deadline, requests.exceptions.Timeout("OAuth request deadline exceeded")):
                 return request_with_proxy_warning_retry(
                     send_request,
                     request_options=request_options,
@@ -2645,11 +2693,37 @@ class CodexOAuthService:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc)
 
+    @classmethod
+    def _access_token_expiration(cls, payload: dict[str, Any]) -> datetime | None:
+        """仅用令牌的 exp 安排刷新，账号授权仍由上游判断。"""
+        claims = cls._parse_jwt_claims(str(payload.get("access_token") or ""))
+        return cls._parse_epoch_or_datetime(claims.get("exp"))
+
+    @classmethod
+    def _token_expiration(cls, token_data: dict[str, Any]) -> datetime:
+        expiration = cls._access_token_expiration(token_data)
+        if expiration is not None:
+            return expiration
+        expires_in = token_data.get("expires_in")
+        if expires_in is not None:
+            return datetime.now(timezone.utc) + timedelta(seconds=max(int(expires_in), 0))
+        return datetime.now(timezone.utc) + CODEX_SCHEDULED_REFRESH_INTERVAL
+
+    @classmethod
+    def _proactive_refresh_reason(cls, payload: dict[str, Any]) -> str | None:
+        now = datetime.now(timezone.utc)
+        expires = cls._access_token_expiration(payload)
+        if expires is not None:
+            return "proactive_expiry" if expires <= now + CODEX_ACCESS_TOKEN_REFRESH_WINDOW else None
+        last_refresh = cls._parse_datetime(payload.get("last_refresh"))
+        if last_refresh and last_refresh <= now - CODEX_SCHEDULED_REFRESH_INTERVAL:
+            return "scheduled"
+        stored = cls._parse_datetime(payload.get("expired"))
+        return "proactive_expiry" if stored and stored <= now else None
+
     def _is_auth_payload_expired(self, payload: dict[str, Any]) -> bool:
-        expires_at = self._parse_datetime(payload.get("expired"))
-        if expires_at is None:
-            return False
-        return expires_at <= datetime.now(timezone.utc)
+        expires_at = self._access_token_expiration(payload) or self._parse_datetime(payload.get("expired"))
+        return expires_at is not None and expires_at <= datetime.now(timezone.utc)
 
     @staticmethod
     def _parse_callback_url(callback_url: str) -> dict[str, str]:

@@ -275,7 +275,7 @@ test('OAuth 生成授权链接且认证失败保持当前登录弹窗', async ({
   await expect(copyBubble).toBeVisible()
   await dialog
     .getByLabel('回调 URL', { exact: true })
-    .fill('http://localhost:1455/auth/callback?code=fixture&state=fixture')
+    .fill('http://127.0.0.1:1455/auth/callback?code=fixture&state=fixture')
   await expect(copyBubble).toHaveCount(0)
   await dialog.getByRole('button', { name: '完成登录' }).click()
   await expect(dialog.getByRole('alert')).toContainText('OAuth callback failed')

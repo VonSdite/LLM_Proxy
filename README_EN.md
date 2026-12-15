@@ -40,7 +40,7 @@
 | --- | --- |
 | **🔀 Multi-protocol gateway** | Serve OpenAI Chat Completions, OpenAI Responses, Claude Messages, and image APIs from one service, with built-in request, response, and streaming event translation. |
 | **🧭 Flexible model routing** | Use `provider/model` routes, custom model mappings, prioritized or sticky multi-target failover, target cooldowns, and per-model visibility controls. |
-| **🔑 Credential pools and OAuth** | Schedule multiple keys with concurrency and request quotas, 429 cooldowns, and Auth Groups. Manage Codex OAuth files, account failover, and runtime status. Optional Responses Lite compatibility supports image generation and saves images by thread in the project's `.codex/generated_images/` directory for local Codex clients. |
+| **🔑 Credential pools and OAuth** | Schedule multiple keys with concurrency and request quotas, 429 cooldowns, and Auth Groups. Codex OAuth supports account failover and standalone image generation and editing. The proxy preserves native Codex tools and the Lite protocol. See [image endpoints](docs/user-guide.md#原生生图与独立图片接口). |
 | **🛡️ Access control and redaction** | Configure downstream API keys, model permissions, token quotas, concurrency and per-minute/daily limits, IP allowlists, and optional request-scoped sensitive-data redaction. |
 | **📊 Usage observability** | Inspect request trends, tokens, cache hits, upstream success rates, first-token latency, TPS, and costs, with 5-minute, hourly, or daily trend intervals available according to the date range. Filter request, mapped, and response models independently, use adaptive column widths in statistics tables, and export Excel files or migration data. |
 | **🧩 Extensions and Agent integration** | Customize headers, requests, responses, and model discovery with Hooks. Extend the admin interface with registered pages and controlled Python actions. Manage local or SSH-based Claude, Codex, opencode, and Hermes configurations. |
@@ -132,8 +132,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 | `POST /v1/responses` | OpenAI Responses compatible requests |
 | `POST /v1/responses/compact` | Context compaction through Codex OAuth |
 | `POST /v1/messages` | Claude Messages compatible requests |
-| `POST /v1/images/generations` | Image generation |
-| `POST /v1/images/edits` | Image editing |
+| `POST /v1/images/generations` | Standalone image generation through Codex OAuth |
+| `POST /v1/images/edits` | Image editing with up to 5 reference images |
 | `GET /v1/models` | List currently available models |
 
 Model IDs use three forms depending on their source:

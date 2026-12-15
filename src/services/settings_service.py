@@ -88,7 +88,6 @@ class SettingsService:
                 "proxy_mode": self._config_manager.get_oauth_proxy_mode(),
                 "proxy": self._config_manager.get_oauth_proxy() or "",
                 "verify_ssl": self._config_manager.is_oauth_verify_ssl_enabled(),
-                "responses_lite_compatibility_enabled": self._config_manager.is_oauth_responses_lite_compatibility_enabled(),
                 "safe_desensitization_enabled": self._config_manager.is_oauth_safe_desensitization_enabled(),
             },
             "api_keys": {
@@ -290,10 +289,6 @@ class SettingsService:
             "proxy": proxy,
             "verify_ssl": verify_ssl,
             "safe_desensitization_enabled": safe_desensitization,
-            "responses_lite_compatibility_enabled": parse_optional_bool(
-                oauth_payload.get("responses_lite_compatibility_enabled"),
-                default=self._config_manager.is_oauth_responses_lite_compatibility_enabled(),
-            ),
         }
 
     @synchronized("_config_manager.write_lock")

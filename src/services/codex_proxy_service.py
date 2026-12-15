@@ -14,7 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 import requests
-from flask import Response, has_request_context, request
+from flask import Response
 
 from ..application.app_context import AppContext
 from ..proxy_core import (
@@ -27,10 +27,15 @@ from ..proxy_core import (
 )
 from ..proxy_core.usage import public_usage_meta
 from ..translators.codex_compat import CodexRequestCompatibility, CodexResponseAdapter
-from ..translators.codex_responses_lite import LITE_METADATA_KEY, convert_lite_body
+from ..translators.codex_images import (
+    build_image_request,
+    has_client_image_tool,
+    image_completion_events,
+    translate_image_response,
+)
 from ..translators.registry import OpenAIResponsesClaudeTranslator, OpenAIResponsesTranslator
 from ..translators.tool_result_utils import UnsupportedToolResultContent
-from ..utils.net import build_module_request_proxies, build_requests_proxy_settings, normalize_ip
+from ..utils.net import build_module_request_proxies, build_requests_proxy_settings
 from ..utils.proxy_warning import (
     PROXY_WARNING_ERROR_CODE,
     PROXY_WARNING_STATUS_CODE,
@@ -38,8 +43,8 @@ from ..utils.proxy_warning import (
     request_with_proxy_warning_retry,
 )
 from ..utils.upstream_limits import buffer_error_response
-from .codex_local_images import CodexLocalImages
 from .codex_oauth_service import (
+    CODEX_ORIGINATOR,
     CODEX_USER_AGENT,
     CodexAuthCandidate,
     CodexOAuthService,
@@ -51,9 +56,13 @@ from .proxy_response_builder import ProxyResponseBuilder, StreamPrivacyRestorer
 from .proxy_service import ProxyErrorInfo
 from .upstream_observation import observe_response
 
-CODEX_BACKEND_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
+CODEX_BACKEND_BASE_URL = "https://chatgpt.com/backend-api/codex"
+CODEX_BACKEND_RESPONSES_URL = f"{CODEX_BACKEND_BASE_URL}/responses"
+CODEX_BACKEND_IMAGE_URLS = {
+    "generate": f"{CODEX_BACKEND_BASE_URL}/images/generations",
+    "edit": f"{CODEX_BACKEND_BASE_URL}/images/edits",
+}
 CODEX_CLIENT_VERSION = ""
-CODEX_ORIGINATOR = "codex-tui"
 CODEX_PROVIDER_NAME = "codex"
 CODEX_PROXY_WARNING_ERROR_CODE = PROXY_WARNING_ERROR_CODE
 CODEX_PROXY_WARNING_STATUS_CODE = PROXY_WARNING_STATUS_CODE
@@ -197,32 +206,6 @@ class CodexProxyService:
                 ),
             )
 
-        local_images = None
-        if (
-            target_format == "openai_responses"
-            and route_name != "responses_compact"
-            and self._is_codex_responses_lite_request(request_data, request_headers)
-            and self._config_manager.is_oauth_responses_lite_compatibility_enabled()
-        ):
-            # 只转换本次请求的副本，账号重试和推理历史重放共用相同协议。
-            request_data = convert_lite_body(request_data)
-            # 同时核对连接来源和代理解析后的地址，避免远程请求触发本地写入。
-            if (
-                has_request_context()
-                and normalize_ip(request.remote_addr) in {"127.0.0.1", "::1"}
-                and normalize_ip(client_ip) in {"127.0.0.1", "::1"}
-            ):
-                local_images = CodexLocalImages.for_request(
-                    request_data, self._get_header(request_headers, "Thread-Id"), self._logger
-                )
-                if local_images is not None:
-                    local_images.add_history_hint(request_data)
-            request_headers = {
-                key: value
-                for key, value in request_headers.items()
-                if key.lower() != CODEX_RESPONSES_LITE_HEADER.lower()
-            }
-
         candidates = self._codex_oauth_service.iter_auth_candidates_for_model(model_name)
         if not candidates:
             retry_after = self._codex_oauth_service.get_quota_retry_after_seconds()
@@ -267,7 +250,6 @@ class CodexProxyService:
                 on_stream_failure=on_stream_failure,
                 desensitize=desensitize,
                 replay_identity=replay_identity,
-                local_images=local_images,
             )
             if failure is not None:
                 if failure.error_code in {
@@ -311,7 +293,7 @@ class CodexProxyService:
         client_ip: str | None = None,
         force_safe_desensitization: bool = False,
     ) -> tuple[Response | None, int, ProxyErrorInfo | None]:
-        """把 OpenAI Images 请求包装成 Codex image_generation 工具调用。"""
+        """按生成和编辑动作调用独立的 Codex Images 端点。"""
         if not self._is_oauth_enabled():
             return (
                 None,
@@ -324,7 +306,6 @@ class CodexProxyService:
                 ),
             )
         del trace_id
-        request_headers = self._prepare_codex_session_headers(request_data, request_headers)
         desensitize = self._is_safe_desensitization_enabled(force=force_safe_desensitization)
         normalized_action = self._normalize_image_action(action)
         if not normalized_action:
@@ -365,8 +346,8 @@ class CodexProxyService:
                 ),
             )
 
-        prompt = str(request_data.get("prompt") or "").strip()
-        if not prompt:
+        prompt = request_data.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
             return (
                 None,
                 400,
@@ -378,36 +359,25 @@ class CodexProxyService:
                 ),
             )
 
-        if normalized_action == "edit" and not self._extract_image_input_urls(request_data):
+        try:
+            image_request_data = build_image_request(request_data, action=normalized_action, model=image_model)
+        except ValueError as exc:
+            missing = not (request_data.get("images") or request_data.get("image"))
             return (
                 None,
                 400,
                 ProxyErrorInfo(
-                    message="Image edit requests require at least one input image",
+                    message=str(exc),
                     status_code=400,
                     error_type="invalid_request_error",
-                    error_code="missing_image",
+                    error_code="missing_image" if missing else "invalid_image",
                 ),
             )
 
-        main_model = self._codex_oauth_service.get_image_generation_main_model()
-        if not main_model:
-            return (
-                None,
-                503,
-                ProxyErrorInfo(
-                    message="No Codex OAuth text model is configured for image generation",
-                    status_code=503,
-                    error_type="upstream_error",
-                    error_code="codex_model_unavailable",
-                ),
-            )
-
-        candidates = [
-            candidate
-            for candidate in self._codex_oauth_service.iter_auth_candidates_for_model(main_model)
-            if not self._is_free_plan_candidate(candidate)
-        ]
+        request_headers = dict(request_headers)
+        if not self._get_header(request_headers, "X-Codex-Image-Turn-Id"):
+            request_headers["X-Codex-Image-Turn-Id"] = str(uuid4())
+        candidates = self._codex_oauth_service.iter_image_auth_candidates()
         if not candidates:
             retry_after = self._codex_oauth_service.get_quota_retry_after_seconds()
             if retry_after is not None:
@@ -433,12 +403,10 @@ class CodexProxyService:
                 ),
             )
 
-        image_request_data = dict(request_data)
-        image_request_data["model"] = image_model
         last_failure: ProxyErrorInfo | None = None
         for candidate in candidates:
             candidate = self._codex_oauth_service.prepare_auth_candidate_for_use(candidate)
-            if candidate is None:
+            if candidate is None or self._is_free_plan_candidate(candidate):
                 continue
             response, status_code, failure = self._proxy_image_with_candidate(
                 candidate=candidate,
@@ -446,7 +414,8 @@ class CodexProxyService:
                 request_headers=request_headers,
                 action=normalized_action,
                 image_model=image_model,
-                main_model=main_model,
+                stream=request_data.get("stream") is True,
+                as_url=str(request_data.get("response_format") or "").strip().lower() == "url",
                 on_complete=on_complete,
                 route_name=route_name,
                 client_ip=client_ip,
@@ -456,6 +425,7 @@ class CodexProxyService:
                 if failure.error_code in {
                     CODEX_PROXY_WARNING_ERROR_CODE,
                     CODEX_UPSTREAM_REDIRECT_ERROR_CODE,
+                    "codex_image_output_missing",
                 }:
                     return response, status_code, failure
                 last_failure = failure
@@ -498,7 +468,6 @@ class CodexProxyService:
         desensitize: bool = False,
         replay_identity: str | None = None,
         omit_reasoning_history: bool = False,
-        local_images: CodexLocalImages | None = None,
     ) -> tuple[Response | None, int, ProxyErrorInfo | None]:
         compact = route_name == "responses_compact"
         translator = self._translator_registry.get("openai_responses", target_format)
@@ -520,27 +489,25 @@ class CodexProxyService:
             upstream_body["service_tier"] = request_data["service_tier"]
         if target_format == "claude_chat":
             self._strip_codex_claude_cache_control(upstream_body)
-        claude_parallel_tool_calls = (
-            upstream_body.get("parallel_tool_calls") if target_format == "claude_chat" else None
-        )
         responses_lite = self._is_codex_responses_lite_request(upstream_body, request_headers)
         if compact:
             self._prepare_compact_body(upstream_body, model_name)
         else:
+            image_model = None
+            if (
+                target_format == "openai_responses"
+                and not responses_lite
+                and not model_name.endswith("spark")
+                and not self._is_free_plan_candidate(candidate)
+            ):
+                image_model = self._codex_oauth_service.get_default_image_model()
             self._apply_codex_body_defaults(
                 upstream_body,
                 model_name,
-                image_generation_model=self._codex_oauth_service.get_default_image_model(),
-                allow_image_generation=self._should_enable_image_generation_tool(
-                    upstream_body,
-                    request_headers,
-                    model_name=model_name,
-                    candidate=candidate,
-                ),
+                image_generation_model=image_model,
+                allow_image_generation=bool(image_model),
                 responses_lite=responses_lite,
             )
-            if claude_parallel_tool_calls is False and self._has_codex_tools(upstream_body):
-                upstream_body["parallel_tool_calls"] = False
         compatibility = CodexRequestCompatibility()
         compatibility.prepare(upstream_body, target_format)
         privacy_context: OutboundPrivacyContext | None = None
@@ -676,7 +643,6 @@ class CodexProxyService:
                     allow_auth_refresh_retry=allow_auth_refresh_retry,
                     desensitize=desensitize,
                     replay_identity=replay_identity,
-                    local_images=local_images,
                     omit_reasoning_history=True,
                 )
             if (
@@ -703,35 +669,13 @@ class CodexProxyService:
                         allow_auth_refresh_retry=False,
                         desensitize=desensitize,
                         replay_identity=replay_identity,
-                        local_images=local_images,
                         omit_reasoning_history=omit_reasoning_history,
                     )
                 if refresh_failure is not None:
                     return None, refresh_failure.status_code, refresh_failure
             if self._is_quota_exhausted_response(upstream_response.status_code, body):
-                retry_after = self._extract_retry_after_seconds(upstream_response, body)
-                retry_after = self._record_quota_exhausted_response(
-                    candidate.name,
-                    error_message=error_message,
-                    error_type=error_type,
-                    retry_after_seconds=retry_after,
-                )
-                self._logger.warning(
-                    "Codex OAuth account quota exhausted: model=%s auth_file=%s",
-                    model_name,
-                    candidate.name,
-                )
-                return (
-                    None,
-                    429,
-                    ProxyErrorInfo(
-                        message="Codex OAuth account quota exhausted",
-                        status_code=429,
-                        error_type="upstream_error",
-                        error_code="codex_quota_exhausted",
-                        response_headers=self._build_retry_after_headers(retry_after),
-                    ),
-                )
+                failure = self._quota_failure(candidate.name, upstream_response, body, error_message, error_type)
+                return None, failure.status_code, failure
             if self._is_model_capacity_response(upstream_response.status_code, body):
                 self._codex_oauth_service.record_auth_file_failure(
                     candidate.name,
@@ -789,7 +733,6 @@ class CodexProxyService:
         if bool(request_data.get("stream", False)):
             try:
                 stream_response = self._build_stream_response(
-                    local_images=local_images,
                     response=upstream_response,
                     translator=translator,
                     model_name=model_name,
@@ -820,7 +763,6 @@ class CodexProxyService:
 
         try:
             return self._build_nonstream_response(
-                local_images=local_images,
                 response=upstream_response,
                 translator=translator,
                 model_name=model_name,
@@ -952,35 +894,26 @@ class CodexProxyService:
         request_headers: dict[str, str],
         action: str,
         image_model: str,
-        main_model: str,
+        stream: bool,
+        as_url: bool,
         on_complete: Callable[[dict[str, Any]], None] | None,
         route_name: str | None,
         client_ip: str | None,
         allow_auth_refresh_retry: bool = True,
         desensitize: bool = False,
     ) -> tuple[Response | None, int, ProxyErrorInfo | None]:
-        upstream_body = self._build_image_responses_body(
-            request_data,
-            action=action,
-            image_model=image_model,
-            main_model=main_model,
-        )
+        upstream_body = request_data
         privacy_context: OutboundPrivacyContext | None = None
         if desensitize:
             upstream_body, privacy_context = self._sanitize_upstream_body(upstream_body, model_name=image_model)
-        upstream_headers = self._build_codex_headers(
-            request_headers,
-            candidate,
-            stream=True,
-            upstream_body=upstream_body,
-        )
+        upstream_headers = self._build_image_headers(request_headers, candidate)
         request_options = self._build_request_options()
 
         try:
             upstream_response = observe_response(
                 lambda: request_with_proxy_warning_retry(
                     lambda: requests.post(
-                        CODEX_BACKEND_RESPONSES_URL,
+                        CODEX_BACKEND_IMAGE_URLS[action],
                         headers=upstream_headers,
                         json=upstream_body,
                         stream=True,
@@ -992,7 +925,9 @@ class CodexProxyService:
                     logger=self._logger,
                     log_context=f"provider=codex image_model={image_model} auth_file={candidate.name}",
                 ),
-                request_data["model"],
+                image_model,
+                actual_model=image_model,
+                upstream_protocol="openai_images",
             )
         except ProxyWarningRequired as exc:
             self._logger.warning(
@@ -1062,16 +997,28 @@ class CodexProxyService:
             ):
                 refreshed_candidate, refresh_failure = self._refresh_candidate_after_auth_error(
                     candidate,
-                    model_name=main_model,
+                    model_name=image_model,
                 )
                 if refreshed_candidate is not None:
+                    if self._is_free_plan_candidate(refreshed_candidate):
+                        return (
+                            None,
+                            403,
+                            ProxyErrorInfo(
+                                message="Codex Images is unavailable on the Free plan",
+                                status_code=403,
+                                error_type="permission_error",
+                                error_code="codex_images_unavailable",
+                            ),
+                        )
                     return self._proxy_image_with_candidate(
                         candidate=refreshed_candidate,
                         request_data=request_data,
                         request_headers=request_headers,
                         action=action,
                         image_model=image_model,
-                        main_model=main_model,
+                        stream=stream,
+                        as_url=as_url,
                         on_complete=on_complete,
                         route_name=route_name,
                         client_ip=client_ip,
@@ -1081,23 +1028,8 @@ class CodexProxyService:
                 if refresh_failure is not None:
                     return None, refresh_failure.status_code, refresh_failure
             if self._is_quota_exhausted_response(upstream_response.status_code, body):
-                retry_after = self._record_quota_exhausted_response(
-                    candidate.name,
-                    error_message=error_message,
-                    error_type=error_type,
-                    retry_after_seconds=self._extract_retry_after_seconds(upstream_response, body),
-                )
-                return (
-                    None,
-                    429,
-                    ProxyErrorInfo(
-                        message="Codex OAuth account quota exhausted",
-                        status_code=429,
-                        error_type="upstream_error",
-                        error_code="codex_quota_exhausted",
-                        response_headers=self._build_retry_after_headers(retry_after),
-                    ),
-                )
+                failure = self._quota_failure(candidate.name, upstream_response, body, error_message, error_type)
+                return None, failure.status_code, failure
             if self._is_model_capacity_response(upstream_response.status_code, body):
                 self._codex_oauth_service.record_auth_file_failure(
                     candidate.name,
@@ -1142,31 +1074,24 @@ class CodexProxyService:
                 ),
             )
 
-        if bool(request_data.get("stream", False)):
-            return (
-                self._build_image_stream_response(
-                    response=upstream_response,
-                    image_model=image_model,
-                    action=action,
-                    response_format=self._normalize_image_response_format(request_data.get("response_format")),
-                    on_complete=on_complete,
-                    auth_file_name=candidate.name,
-                    auth_account_id=self._get_candidate_usage_account_id(candidate),
-                    privacy_context=privacy_context,
-                ),
-                upstream_response.status_code,
-                None,
+        try:
+            return self._build_native_image_response(
+                response=upstream_response,
+                image_model=image_model,
+                action=action,
+                stream=stream,
+                as_url=as_url,
+                on_complete=on_complete,
+                candidate=candidate,
+                privacy_context=privacy_context,
             )
-
-        return self._build_image_nonstream_response(
-            response=upstream_response,
-            image_model=image_model,
-            response_format=self._normalize_image_response_format(request_data.get("response_format")),
-            on_complete=on_complete,
-            auth_file_name=candidate.name,
-            auth_account_id=self._get_candidate_usage_account_id(candidate),
-            privacy_context=privacy_context,
-        )
+        except (requests.exceptions.RequestException, OSError) as exc:
+            return self._build_candidate_transport_failure(
+                candidate_name=candidate.name,
+                model_name=image_model,
+                exc=exc,
+                response_started=True,
+            )
 
     def _build_candidate_transport_failure(
         self,
@@ -1220,12 +1145,17 @@ class CodexProxyService:
         body["model"] = model_name
         body["stream"] = True
         body["store"] = False
-        body["parallel_tool_calls"] = False if responses_lite else True
+        parallel_explicit = isinstance(body.get("parallel_tool_calls"), bool)
+        if responses_lite:
+            body["parallel_tool_calls"] = False
+        elif not parallel_explicit:
+            body["parallel_tool_calls"] = True
         include = body.get("include")
-        include_sources = isinstance(include, list) and "web_search_call.action.sources" in include
         body["include"] = ["reasoning.encrypted_content"]
-        if include_sources:
-            body["include"].append("web_search_call.action.sources")
+        if isinstance(include, list):
+            for field in ("output.encrypted_content", "web_search_call.action.sources"):
+                if field in include:
+                    body["include"].append(field)
         if isinstance(body.get("input"), str):
             body["input"] = [
                 {
@@ -1268,9 +1198,9 @@ class CodexProxyService:
         body.pop("previous_response_id", None)
         body.pop("metadata", None)
         CodexProxyService._normalize_codex_builtin_tools(body)
-        if allow_image_generation:
+        if allow_image_generation and image_generation_model and not responses_lite and not has_client_image_tool(body):
             CodexProxyService._ensure_image_generation_tool(body, image_generation_model)
-        if not responses_lite and not CodexProxyService._has_codex_tools(body):
+        if not responses_lite and not parallel_explicit and not CodexProxyService._has_codex_tools(body):
             body.pop("parallel_tool_calls", None)
         if not responses_lite and body.get("instructions") is None:
             body["instructions"] = ""
@@ -1345,6 +1275,7 @@ class CodexProxyService:
         normalized_model = str(image_generation_model or "").strip()
         default_tool: dict[str, Any] = {
             "type": "image_generation",
+            "action": "generate",
             "output_format": "png",
         }
         if normalized_model:
@@ -1363,43 +1294,7 @@ class CodexProxyService:
                 if normalized_model and not str(tool.get("model") or "").strip():
                     tool["model"] = normalized_model
                 return
-            if CodexProxyService._is_image_generation_function_tool(tool):
-                return
         tools.append(default_tool)
-
-    @staticmethod
-    def _is_image_generation_function_tool(tool: dict[str, Any]) -> bool:
-        tool_type = str(tool.get("type") or "").strip()
-        if tool_type == "function":
-            return str(tool.get("name") or "").strip() == "image_gen.imagegen"
-        if tool_type != "namespace" or str(tool.get("name") or "").strip() != "image_gen":
-            return False
-        nested_tools = tool.get("tools")
-        if not isinstance(nested_tools, list):
-            return False
-        for nested_tool in nested_tools:
-            if not isinstance(nested_tool, dict):
-                continue
-            if (
-                str(nested_tool.get("type") or "").strip() == "function"
-                and str(nested_tool.get("name") or "").strip() == "imagegen"
-            ):
-                return True
-        return False
-
-    def _should_enable_image_generation_tool(
-        self,
-        body: dict[str, Any],
-        request_headers: dict[str, str],
-        *,
-        model_name: str,
-        candidate: CodexAuthCandidate,
-    ) -> bool:
-        if self._is_codex_responses_lite_request(body, request_headers):
-            return False
-        if str(model_name or "").strip().endswith("spark"):
-            return False
-        return not self._is_free_plan_candidate(candidate)
 
     @staticmethod
     def _is_codex_responses_lite_request(body: dict[str, Any], request_headers: dict[str, str]) -> bool:
@@ -1409,7 +1304,7 @@ class CodexProxyService:
         client_metadata = body.get("client_metadata")
         if not isinstance(client_metadata, dict):
             return False
-        value = client_metadata.get(LITE_METADATA_KEY)
+        value = client_metadata.get("ws_request_header_x_openai_internal_codex_responses_lite")
         if isinstance(value, bool):
             return value
         return str(value or "").strip().lower() == "true"
@@ -1418,120 +1313,21 @@ class CodexProxyService:
     def _is_free_plan_candidate(candidate: CodexAuthCandidate) -> bool:
         return str(candidate.plan_type or "").strip().lower() == "free"
 
-    def _build_image_responses_body(
-        self,
-        request_data: dict[str, Any],
-        *,
-        action: str,
-        image_model: str,
-        main_model: str,
-    ) -> dict[str, Any]:
-        tool: dict[str, Any] = {
-            "type": "image_generation",
-            "action": action,
-            "model": image_model,
-        }
-        string_fields = [
-            "size",
-            "quality",
-            "background",
-            "output_format",
-            "moderation",
-        ]
-        if action == "edit":
-            string_fields.append("input_fidelity")
-        for field in string_fields:
-            value = str(request_data.get(field) or "").strip()
-            if value:
-                tool[field] = value
-
-        for field in ("output_compression", "partial_images"):
-            value = request_data.get(field)
-            if value in (None, ""):
-                continue
-            try:
-                tool[field] = int(value)
-            except (TypeError, ValueError):
-                continue
-
-        mask_url = self._extract_mask_image_url(request_data)
-        if mask_url:
-            tool["input_image_mask"] = {"image_url": mask_url}
-
-        content: list[dict[str, Any]] = [
-            {
-                "type": "input_text",
-                "text": str(request_data.get("prompt") or "").strip(),
-            }
-        ]
-        for image_url in self._extract_image_input_urls(request_data):
-            content.append({"type": "input_image", "image_url": image_url})
-
-        return {
-            "instructions": "",
-            "stream": True,
-            "reasoning": {"effort": "medium", "summary": "auto"},
-            "parallel_tool_calls": True,
-            "include": ["reasoning.encrypted_content"],
-            "model": main_model,
-            "store": False,
-            "tool_choice": {"type": "image_generation"},
-            "tools": [tool],
-            "input": [
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": content,
-                }
-            ],
-        }
-
     @staticmethod
     def _normalize_image_action(action: str) -> str:
         normalized_action = str(action or "").strip().lower()
         return normalized_action if normalized_action in {"generate", "edit"} else ""
 
-    @staticmethod
-    def _normalize_image_response_format(response_format: Any) -> str:
-        return "url" if str(response_format or "").strip().lower() == "url" else "b64_json"
-
     @classmethod
-    def _extract_image_input_urls(cls, request_data: dict[str, Any]) -> list[str]:
-        urls: list[str] = []
-
-        def append_url(value: Any) -> None:
-            if isinstance(value, str):
-                image_url = value.strip()
-            elif isinstance(value, dict):
-                image_url = str(value.get("image_url") or value.get("url") or "").strip()
-            else:
-                image_url = ""
-            if image_url:
-                urls.append(image_url)
-
-        images = request_data.get("images")
-        if isinstance(images, list):
-            for item in images:
-                append_url(item)
-        else:
-            append_url(images)
-
-        image = request_data.get("image")
-        if isinstance(image, list):
-            for item in image:
-                append_url(item)
-        else:
-            append_url(image)
-        return list(dict.fromkeys(urls))
-
-    @staticmethod
-    def _extract_mask_image_url(request_data: dict[str, Any]) -> str:
-        mask = request_data.get("mask")
-        if isinstance(mask, str):
-            return mask.strip()
-        if isinstance(mask, dict):
-            return str(mask.get("image_url") or mask.get("url") or "").strip()
-        return ""
+    def _build_image_headers(cls, source: dict[str, str], candidate: CodexAuthCandidate) -> dict[str, str]:
+        """仅透传独立图片请求的客户端标记，认证信息取自本次选中的账号。"""
+        headers = cls._codex_auth_headers(source, candidate)
+        headers["Accept"] = "application/json"
+        headers["X-Codex-Image-Turn-Id"] = cls._get_header(source, "X-Codex-Image-Turn-Id")
+        metadata = cls._get_header(source, "X-Codex-Turn-Metadata")
+        if metadata:
+            headers["X-Codex-Turn-Metadata"] = metadata
+        return headers
 
     @classmethod
     def _prepare_codex_session_headers(
@@ -1563,6 +1359,21 @@ class CodexProxyService:
         headers["Session_id"] = session_id
         return headers
 
+    @classmethod
+    def _codex_auth_headers(cls, source: dict[str, str], candidate: CodexAuthCandidate) -> dict[str, str]:
+        user_agent = cls._get_header(source, "User-Agent")
+        if not user_agent.startswith(("codex_cli_rs/", "codex_vscode/", "codex_exec/", "codex-tui/", "Codex/")):
+            user_agent = CODEX_USER_AGENT
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {candidate.access_token}",
+            "User-Agent": user_agent,
+            "Originator": cls._get_header(source, "Originator") or CODEX_ORIGINATOR,
+        }
+        if candidate.account_id:
+            headers["Chatgpt-Account-Id"] = candidate.account_id
+        return headers
+
     def _build_codex_headers(
         self,
         request_headers: dict[str, str],
@@ -1572,18 +1383,14 @@ class CodexProxyService:
         upstream_body: dict[str, Any],
     ) -> dict[str, str]:
         source_headers = request_headers or {}
-        originator = self._get_header(source_headers, "Originator") or CODEX_ORIGINATOR
         client_version = self._get_header(source_headers, "Version") or CODEX_CLIENT_VERSION
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {candidate.access_token}",
-            "User-Agent": CODEX_USER_AGENT,
-            "Accept": "text/event-stream" if stream else "application/json",
-            "Connection": "Keep-Alive",
-            "Originator": originator,
-        }
+        headers = self._codex_auth_headers(source_headers, candidate)
+        headers["Accept"] = "text/event-stream" if stream else "application/json"
+        headers["Connection"] = "Keep-Alive"
         for header_name in (
             "X-Codex-Beta-Features",
+            "X-Codex-Exclude",
+            "X-Codex-Exclude-Stream-Fields",
             "X-Codex-Turn-Metadata",
             "X-Codex-Turn-State",
             "X-Client-Request-Id",
@@ -1610,8 +1417,6 @@ class CodexProxyService:
             if tier:
                 routing_hint += f";tier={tier}"
             headers["X-Codex-Routing-Hint"] = routing_hint
-        if candidate.account_id:
-            headers["Chatgpt-Account-Id"] = candidate.account_id
         return headers
 
     def _build_request_options(self) -> dict[str, Any]:
@@ -1696,7 +1501,6 @@ class CodexProxyService:
         auth_file_name: str,
         auth_account_id: str,
         on_stream_failure: Callable[[dict[str, Any]], None] | None,
-        local_images: CodexLocalImages | None = None,
         privacy_context: OutboundPrivacyContext | None = None,
     ) -> Response:
         del route_name, client_ip
@@ -1755,8 +1559,6 @@ class CodexProxyService:
             try:
                 for event in decode_stream_events(response.iter_content(chunk_size=None), "sse_json"):
                     if event.kind == "json" and isinstance(event.payload, dict):
-                        if local_images is not None:
-                            local_images.observe(event.payload)
                         ProxyResponseBuilder._update_meta_from_payload(
                             meta,
                             event.payload,
@@ -1934,7 +1736,6 @@ class CodexProxyService:
         client_ip: str | None,
         auth_file_name: str,
         auth_account_id: str,
-        local_images: CodexLocalImages | None = None,
         privacy_context: OutboundPrivacyContext | None = None,
     ) -> tuple[Response | None, int, ProxyErrorInfo | None]:
         del route_name, client_ip
@@ -1944,8 +1745,6 @@ class CodexProxyService:
             for event in decode_stream_events(response.iter_content(chunk_size=None), "sse_json"):
                 if event.kind != "json" or not isinstance(event.payload, dict):
                     continue
-                if local_images is not None:
-                    local_images.observe(event.payload)
                 payload = translator.observe(event.payload)
                 event_type = str(event.payload.get("type") or event.event or "").strip()
                 if event_type in {"response.completed", "response.done", "response.incomplete"}:
@@ -2022,364 +1821,82 @@ class CodexProxyService:
         finally:
             response.close()
 
-    def _build_image_nonstream_response(
-        self,
-        *,
-        response: requests.Response,
-        image_model: str,
-        response_format: str,
-        on_complete: Callable[[dict[str, Any]], None] | None,
-        auth_file_name: str,
-        auth_account_id: str,
-        privacy_context: OutboundPrivacyContext | None = None,
-    ) -> tuple[Response | None, int, ProxyErrorInfo | None]:
-        try:
-            completed_payload, failed_payload, image_items = self._collect_image_response_events(response)
-            if completed_payload is None:
-                error_message = self._extract_stream_failure_message(failed_payload)
-                self._codex_oauth_service.record_auth_file_failure(
-                    auth_file_name,
-                    error_message,
-                    status_code=502,
-                    error_type="codex_image_stream_incomplete",
-                )
-                return (
-                    None,
-                    502,
-                    ProxyErrorInfo(
-                        message=error_message,
-                        status_code=502,
-                        error_type="upstream_error",
-                        error_code="codex_image_stream_incomplete",
-                    ),
-                )
-
-            results, created_at, usage = self._extract_image_results(completed_payload, image_items)
-            if not results:
-                self._codex_oauth_service.record_auth_file_failure(
-                    auth_file_name,
-                    "Codex image generation completed without image output",
-                    status_code=502,
-                    error_type="codex_image_output_missing",
-                )
-                return (
-                    None,
-                    502,
-                    ProxyErrorInfo(
-                        message="Codex image generation completed without image output",
-                        status_code=502,
-                        error_type="upstream_error",
-                        error_code="codex_image_output_missing",
-                    ),
-                )
-
-            payload = self._build_images_api_response(results, created_at, usage, response_format)
-            if privacy_context is not None:
-                payload = privacy_context.restore_payload(payload)
-            if on_complete is not None:
-                try:
-                    on_complete(
-                        self._build_auth_usage_meta(
-                            self._build_image_response_meta(image_model, usage),
-                            model_name=image_model,
-                            auth_file_name=auth_file_name,
-                            auth_account_id=auth_account_id,
-                        )
-                    )
-                except Exception as exc:
-                    self._logger.error("Error in Codex image on_complete callback: %s", exc)
-            self._codex_oauth_service.record_auth_file_success(auth_file_name)
-            return (
-                Response(
-                    json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    status=response.status_code,
-                    headers={"Content-Type": "application/json; charset=utf-8"},
-                ),
-                response.status_code,
-                None,
-            )
-        finally:
-            response.close()
-
-    def _build_image_stream_response(
+    def _build_native_image_response(
         self,
         *,
         response: requests.Response,
         image_model: str,
         action: str,
-        response_format: str,
+        stream: bool,
+        as_url: bool,
         on_complete: Callable[[dict[str, Any]], None] | None,
-        auth_file_name: str,
-        auth_account_id: str,
-        privacy_context: OutboundPrivacyContext | None = None,
-    ) -> Response:
-        downstream_headers = self._filter_response_headers(response.headers)
-        downstream_headers["Content-Type"] = "text/event-stream; charset=utf-8"
-        downstream_headers["Cache-Control"] = "no-cache"
-        stream_prefix = "image_edit" if action == "edit" else "image_generation"
-
-        def generate() -> Iterator[bytes]:
-            completed = False
-            failed_payload: dict[str, Any] | None = None
-            image_items: list[tuple[int, dict[str, Any]]] = []
-            usage: dict[str, Any] | None = None
-            try:
-                for event in decode_stream_events(response.iter_content(chunk_size=None), "sse_json"):
-                    if event.kind != "json" or not isinstance(event.payload, dict):
-                        continue
-                    payload = event.payload
-                    event_type = str(payload.get("type") or event.event or "").strip()
-                    if event_type == "response.image_generation_call.partial_image":
-                        frame = self._build_image_partial_frame(payload, response_format, stream_prefix)
-                        if frame:
-                            yield frame
-                        continue
-                    if event_type == "response.output_item.done":
-                        item = payload.get("item")
-                        if isinstance(item, dict) and str(item.get("type") or "") == "image_generation_call":
-                            image_items.append((int(payload.get("output_index") or 0), item))
-                        continue
-                    if event_type in {"response.completed", "response.done"}:
-                        completed = True
-                        results, _, usage = self._extract_image_results(payload, image_items)
-                        for result in results:
-                            if privacy_context is not None:
-                                result = privacy_context.restore_payload(result)
-                            yield self._build_image_completed_frame(
-                                result,
-                                usage,
-                                response_format,
-                                stream_prefix,
-                            )
-                        continue
-                    if event_type in {"response.failed", "response.cancelled", "error"}:
-                        failed_payload = payload
-                        yield self._build_image_error_frame(
-                            self._extract_stream_failure_message(failed_payload),
-                            stream_prefix,
-                        )
-            except GeneratorExit:
-                raise
-            except (requests.exceptions.RequestException, OSError) as exc:
-                self._logger.error(
-                    "Codex image upstream stream error: image_model=%s auth_file=%s error=%s",
-                    image_model,
-                    auth_file_name,
-                    exc,
-                )
-                self._codex_oauth_service.record_auth_file_failure(
-                    auth_file_name,
-                    str(exc),
-                    status_code=502,
-                    error_type="codex_image_stream_failed",
-                )
-                yield self._build_image_error_frame("Upstream stream interrupted", stream_prefix)
-            finally:
-                try:
-                    response.close()
-                except Exception as exc:
-                    self._logger.error("Error closing Codex image upstream stream response: %s", exc)
-                if failed_payload is not None:
-                    self._codex_oauth_service.record_auth_file_failure(
-                        auth_file_name,
-                        self._extract_stream_failure_message(failed_payload),
-                        status_code=502,
-                        error_type="codex_image_stream_failed",
-                    )
-                elif completed:
-                    self._codex_oauth_service.record_auth_file_success(auth_file_name)
-                    if on_complete is not None:
-                        try:
-                            on_complete(
-                                self._build_auth_usage_meta(
-                                    self._build_image_response_meta(image_model, usage),
-                                    model_name=image_model,
-                                    auth_file_name=auth_file_name,
-                                    auth_account_id=auth_account_id,
-                                )
-                            )
-                        except Exception as exc:
-                            self._logger.error("Error in Codex image on_complete callback: %s", exc)
-
-        return ProxyResponseBuilder.create_streaming_response(
-            generate(),
-            status_code=response.status_code,
-            headers=downstream_headers,
-            on_started=lambda: None,
-        )
-
-    def _collect_image_response_events(
-        self,
-        response: requests.Response,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[tuple[int, dict[str, Any]]]]:
-        completed_payload: dict[str, Any] | None = None
-        failed_payload: dict[str, Any] | None = None
-        image_items: list[tuple[int, dict[str, Any]]] = []
-        for event in decode_stream_events(response.iter_content(chunk_size=None), "sse_json"):
-            if event.kind != "json" or not isinstance(event.payload, dict):
-                continue
-            event_type = str(event.payload.get("type") or event.event or "").strip()
-            if event_type in {"response.completed", "response.done"}:
-                completed_payload = event.payload
-            elif event_type in {"response.failed", "response.cancelled", "error"}:
-                failed_payload = event.payload
-            elif event_type == "response.output_item.done":
-                item = event.payload.get("item")
-                if isinstance(item, dict) and str(item.get("type") or "").strip() == "image_generation_call":
-                    image_items.append((int(event.payload.get("output_index") or 0), item))
-        return completed_payload, failed_payload, image_items
-
-    @classmethod
-    def _extract_image_results(
-        cls,
-        completed_payload: dict[str, Any],
-        image_items: list[tuple[int, dict[str, Any]]],
-    ) -> tuple[list[dict[str, Any]], int, dict[str, Any] | None]:
-        response = completed_payload.get("response")
-        if not isinstance(response, dict):
-            response = completed_payload
-        created_at = cls._safe_int(response.get("created_at"), int(time.time()))
-        usage = cls._extract_image_usage(response)
-
-        output_items = response.get("output")
-        source_items: list[dict[str, Any]] = []
-        if isinstance(output_items, list) and output_items:
-            source_items = [item for item in output_items if isinstance(item, dict)]
-        elif image_items:
-            source_items = [item for _, item in sorted(image_items, key=lambda pair: pair[0])]
-
-        results: list[dict[str, Any]] = []
-        for item in source_items:
-            if str(item.get("type") or "").strip() != "image_generation_call":
-                continue
-            result = str(item.get("result") or "").strip()
-            if not result:
-                continue
-            results.append(
-                {
-                    "result": result,
-                    "revised_prompt": str(item.get("revised_prompt") or "").strip(),
-                    "output_format": str(item.get("output_format") or "").strip(),
-                    "size": str(item.get("size") or "").strip(),
-                    "background": str(item.get("background") or "").strip(),
-                    "quality": str(item.get("quality") or "").strip(),
-                }
+        candidate: CodexAuthCandidate,
+        privacy_context: OutboundPrivacyContext | None,
+    ) -> tuple[Response | None, int, ProxyErrorInfo | None]:
+        try:
+            payload = translate_image_response(response.json(), as_url=as_url)
+        except ValueError:
+            message = "Codex Images returned an invalid or empty image response"
+            self._codex_oauth_service.record_auth_file_failure(
+                candidate.name, message, status_code=502, error_type="codex_image_output_missing"
             )
-        return results, created_at, usage
+            return (
+                None,
+                502,
+                ProxyErrorInfo(
+                    message=message,
+                    status_code=502,
+                    error_type="upstream_error",
+                    error_code="codex_image_output_missing",
+                ),
+            )
+        finally:
+            response.close()
 
-    @staticmethod
-    def _extract_image_usage(response: dict[str, Any]) -> dict[str, Any] | None:
-        tool_usage = response.get("tool_usage")
-        if isinstance(tool_usage, dict) and isinstance(tool_usage.get("image_gen"), dict):
-            return dict(tool_usage["image_gen"])
-        usage = response.get("usage")
-        return dict(usage) if isinstance(usage, dict) else None
-
-    @classmethod
-    def _build_images_api_response(
-        cls,
-        results: list[dict[str, Any]],
-        created_at: int,
-        usage: dict[str, Any] | None,
-        response_format: str,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "created": created_at,
-            "data": [],
-        }
-        first = results[0] if results else {}
-        for field in ("background", "output_format", "quality", "size"):
-            if first.get(field):
-                payload[field] = first[field]
-        if usage:
-            payload["usage"] = usage
-
-        for result in results:
-            item: dict[str, Any] = {}
-            revised_prompt = str(result.get("revised_prompt") or "").strip()
-            if revised_prompt:
-                item["revised_prompt"] = revised_prompt
-            b64_json = str(result.get("result") or "")
-            if response_format == "url":
-                item["url"] = f"data:{cls._image_mime_type(result.get('output_format'))};base64,{b64_json}"
-            else:
-                item["b64_json"] = b64_json
-            payload["data"].append(item)
-        return payload
-
-    @classmethod
-    def _build_image_partial_frame(
-        cls,
-        payload: dict[str, Any],
-        response_format: str,
-        stream_prefix: str,
-    ) -> bytes:
-        partial_image_b64 = str(payload.get("partial_image_b64") or "").strip()
-        if not partial_image_b64:
-            return b""
-        event_name = f"{stream_prefix}.partial_image"
-        data: dict[str, Any] = {
-            "type": event_name,
-            "partial_image_index": cls._safe_int(payload.get("partial_image_index"), 0),
-        }
-        if response_format == "url":
-            data["url"] = f"data:{cls._image_mime_type(payload.get('output_format'))};base64,{partial_image_b64}"
+        if privacy_context is not None:
+            payload = privacy_context.restore_payload(payload)
+        headers = {}
+        correlation = self._get_header(response.headers, "X-Codex-Imagegen-Request-Id")
+        if correlation:
+            headers["X-Codex-Imagegen-Request-Id"] = correlation
+        if stream:
+            headers["Cache-Control"] = "no-cache"
+            result = Response(
+                image_completion_events(payload, action),
+                status=response.status_code,
+                headers=headers,
+                content_type="text/event-stream; charset=utf-8",
+            )
         else:
-            data["b64_json"] = partial_image_b64
-        return cls._build_image_sse_frame(event_name, data)
+            result = Response(
+                json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                status=response.status_code,
+                headers=headers,
+                content_type="application/json; charset=utf-8",
+            )
 
-    @classmethod
-    def _build_image_completed_frame(
-        cls,
-        result: dict[str, Any],
-        usage: dict[str, Any] | None,
-        response_format: str,
-        stream_prefix: str,
-    ) -> bytes:
-        event_name = f"{stream_prefix}.completed"
-        data: dict[str, Any] = {"type": event_name}
-        if usage:
-            data["usage"] = usage
-        b64_json = str(result.get("result") or "")
-        if response_format == "url":
-            data["url"] = f"data:{cls._image_mime_type(result.get('output_format'))};base64,{b64_json}"
-        else:
-            data["b64_json"] = b64_json
-        return cls._build_image_sse_frame(event_name, data)
-
-    @classmethod
-    def _build_image_error_frame(cls, message: str, stream_prefix: str) -> bytes:
-        event_name = f"{stream_prefix}.error"
-        return cls._build_image_sse_frame(
-            event_name,
-            {
-                "type": event_name,
-                "error": {
-                    "message": message,
-                    "type": "upstream_error",
-                },
-            },
-        )
-
-    @staticmethod
-    def _build_image_sse_frame(event_name: str, payload: dict[str, Any]) -> bytes:
-        data = json.dumps(payload, ensure_ascii=False)
-        return f"event: {event_name}\ndata: {data}\n\n".encode("utf-8")
-
-    @staticmethod
-    def _image_mime_type(output_format: Any) -> str:
-        normalized_format = str(output_format or "").strip().lower()
-        if normalized_format in {"jpg", "jpeg"}:
-            return "image/jpeg"
-        if normalized_format == "webp":
-            return "image/webp"
-        return "image/png"
+        self._codex_oauth_service.record_auth_file_success(candidate.name)
+        if on_complete is not None:
+            usage = payload.get("usage")
+            actual_model = str(payload.get("model") or "").strip() or image_model
+            meta = self._build_auth_usage_meta(
+                self._build_image_response_meta(actual_model, usage if isinstance(usage, dict) else None),
+                model_name=image_model,
+                auth_file_name=candidate.name,
+                auth_account_id=self._get_candidate_usage_account_id(candidate),
+                upstream_source_format="openai_images",
+            )
+            try:
+                on_complete(meta)
+            except Exception as exc:
+                self._logger.error("Error in Codex image on_complete callback: %s", exc)
+        return result, response.status_code, None
 
     @staticmethod
     def _safe_int(value: Any, fallback: int) -> int:
         try:
             return int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return fallback
 
     @classmethod
@@ -2413,10 +1930,11 @@ class CodexProxyService:
         auth_file_name: str,
         auth_account_id: str,
         service_tier: Any = None,
+        upstream_source_format: str = "openai_responses",
     ) -> dict[str, Any]:
         """附加最终认证文件身份和请求发生时的模型费用估算。"""
         result = dict(usage_meta)
-        result["upstream_source_format"] = "openai_responses"
+        result["upstream_source_format"] = upstream_source_format
         pricing_model = str(result.get("response_model") or model_name).strip()
         result["auth_file_name"] = auth_file_name
         result["auth_account_id"] = auth_account_id
@@ -2539,6 +2057,72 @@ class CodexProxyService:
         )
         return refreshed_candidate, None
 
+    def _quota_failure(
+        self,
+        auth_file_name: str,
+        response: requests.Response,
+        body: bytes,
+        message: str,
+        error_type: str,
+    ) -> ProxyErrorInfo:
+        """区分图片专项额度和账号共享额度，向官方客户端保留限额类型和重置时间。"""
+        retry = self._extract_retry_after_seconds(response, body)
+        limit = self._get_header(response.headers, "X-Codex-Active-Limit").lower()
+        if limit in {"image_gen", "imagegen_premium"}:
+            headers = {"X-Codex-Active-Limit": limit}
+            correlation = self._get_header(response.headers, "X-Codex-Imagegen-Request-Id")
+            if correlation:
+                headers["X-Codex-Imagegen-Request-Id"] = correlation
+            payload = json.loads(body)
+            error = payload.get("error")
+            reset_at = self._safe_int((error if isinstance(error, dict) else payload).get("resets_at"), 0)
+            windows = []
+            for window in ("primary", "secondary"):
+                prefix = f"x-{limit.replace('_', '-')}-{window}-"
+                for field in ("used-percent", "window-minutes", "reset-at"):
+                    key = prefix + field
+                    value = self._get_header(response.headers, key)
+                    if value:
+                        headers[key] = value
+                try:
+                    if float(headers.get(prefix + "used-percent", 0)) >= 100:
+                        windows.append(self._safe_int(headers.get(prefix + "reset-at"), 0))
+                except ValueError:
+                    continue
+            reset_at = reset_at or max(windows, default=0)
+            if retry is None and reset_at:
+                retry = max(reset_at - time.time(), 1)
+            headers.update(self._build_retry_after_headers(retry) or {})
+            self._codex_oauth_service.record_auth_file_failure(
+                auth_file_name,
+                message,
+                status_code=429,
+                error_type="image_limit_reached",
+                retry_after_seconds=retry,
+            )
+            return ProxyErrorInfo(
+                message=message,
+                status_code=429,
+                error_type="usage_limit_reached",
+                error_code="codex_image_quota_exhausted",
+                details={"limit_id": limit, "resets_at": reset_at or None},
+                response_headers=headers,
+            )
+
+        retry = self._record_quota_exhausted_response(
+            auth_file_name,
+            error_message=message,
+            error_type=error_type,
+            retry_after_seconds=retry,
+        )
+        return ProxyErrorInfo(
+            message="Codex OAuth account quota exhausted",
+            status_code=429,
+            error_type="upstream_error",
+            error_code="codex_quota_exhausted",
+            response_headers=self._build_retry_after_headers(retry),
+        )
+
     def _record_quota_exhausted_response(
         self,
         auth_file_name: str,
@@ -2565,7 +2149,7 @@ class CodexProxyService:
     @staticmethod
     def _build_retry_after_headers(retry_after_seconds: float | None) -> dict[str, str] | None:
         """构造符合 HTTP Retry-After 语义的整数秒响应头。"""
-        if retry_after_seconds is None:
+        if retry_after_seconds is None or not math.isfinite(retry_after_seconds):
             return None
         return {"Retry-After": str(max(math.ceil(retry_after_seconds), 1))}
 

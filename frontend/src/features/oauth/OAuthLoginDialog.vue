@@ -135,11 +135,11 @@ const dirty = useDraftChanges(() => callback.value)
         label="回调 URL"
         :error="fieldError"
         hint="登录完成后，复制地址栏中的完整 URL。"
-        help="先在授权链接中完成登录，再粘贴跳转后的完整 localhost 回调地址，保留 code、state 等查询参数。即使浏览器提示本地页面无法访问，也可复制该地址回来完成登录；重新生成链接后请使用新链接对应的回调。"
+        help="先在授权链接中完成登录，再粘贴跳转后的完整本机回调地址，保留 code、state 等查询参数。即使浏览器提示本地页面无法访问，也可复制该地址回来完成登录；重新生成链接后请使用新链接对应的回调。"
       >
         <UiInput
           v-model="callback"
-          placeholder="http://localhost:1455/auth/callback?…"
+          placeholder="http://127.0.0.1:1455/auth/callback?…"
           autocomplete="off"
           :disabled="busy"
         />

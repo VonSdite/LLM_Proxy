@@ -187,8 +187,11 @@ class CodexOAuthServiceTests(unittest.TestCase):
                 return token_lock
 
             def fake_post(url: str, **kwargs: Any) -> FakeResponse:
-                self.assertEqual("refresh-old", kwargs["data"]["refresh_token"])
-                refresh_tokens.append(kwargs["data"]["refresh_token"])
+                self.assertEqual("application/json", kwargs["headers"]["Content-Type"])
+                self.assertNotIn("scope", kwargs["json"])
+                self.assertEqual("proactive_expiry", kwargs["json"]["refresh_reason"])
+                self.assertEqual("refresh-old", kwargs["json"]["refresh_token"])
+                refresh_tokens.append(kwargs["json"]["refresh_token"])
                 refresh_started.set()
                 self.assertTrue(release_refresh.wait(5), "Token exchange was not released")
                 return FakeResponse({"access_token": "access-new", "refresh_token": "refresh-new", "expires_in": 3600})
@@ -241,7 +244,7 @@ class CodexOAuthServiceTests(unittest.TestCase):
             release_first = threading.Event()
 
             def fake_post(url: str, **kwargs: Any) -> FakeResponse:
-                refresh_token = kwargs["data"]["refresh_token"]
+                refresh_token = kwargs["json"]["refresh_token"]
                 if refresh_token == "refresh-first":
                     first_started.set()
                     self.assertTrue(release_first.wait(5), "First token exchange was not released")
@@ -512,7 +515,83 @@ class CodexOAuthServiceTests(unittest.TestCase):
         self.assertEqual(["code"], query["response_type"])
         self.assertEqual(["S256"], query["code_challenge_method"])
         self.assertEqual(["true"], query["codex_cli_simplified_flow"])
+        self.assertEqual(["codex_cli_rs"], query["originator"])
+        self.assertEqual(["openid profile email offline_access"], query["scope"])
+        self.assertNotIn("prompt", query)
         self.assertTrue(result["state"])
+
+    def test_proactive_refresh_uses_selected_credential_and_reuses_updated_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            service = self._build_service(root)
+            service.add_model("gpt-5.4")
+            auth_dir = root / "data/oauth/codex"
+            expiry = int(time.time()) + 120
+            claims = base64.urlsafe_b64encode(json.dumps({"exp": expiry}).encode()).decode().rstrip("=")
+            for name in ["first", "second"]:
+                (auth_dir / f"{name}.json").write_text(
+                    json.dumps(
+                        {
+                            "type": "codex",
+                            "access_token": f"e30.{claims}.test",
+                            "refresh_token": name,
+                            "expired": "2999-01-01T00:00:00Z",
+                            "plan_type": "pro",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            with patch.object(
+                service,
+                "_request_with_proxy_warning_retry",
+                return_value=FakeResponse({"access_token": "new", "refresh_token": "new-refresh", "expires_in": 3600}),
+            ) as post:
+                candidates = service.iter_auth_candidates_for_model("gpt-5.4")
+                self.assertEqual(2, len(candidates))
+                post.assert_not_called()
+                selected = candidates[0]
+                self.assertEqual("new", service.prepare_auth_candidate_for_use(selected).access_token)
+                self.assertEqual("new", service.prepare_auth_candidate_for_use(selected).access_token)
+                post.assert_called_once()
+                self.assertEqual("proactive_expiry", post.call_args.kwargs["json"]["refresh_reason"])
+                self.assertEqual(selected.payload["refresh_token"], post.call_args.kwargs["json"]["refresh_token"])
+
+    def test_refresh_schedule_and_expiry_use_official_token_fields(self) -> None:
+        service = CodexOAuthService
+        now = int(time.time())
+        claims = base64.urlsafe_b64encode(json.dumps({"exp": now + 7200}).encode()).decode().rstrip("=")
+        payload = {"access_token": f"e30.{claims}.test", "last_refresh": "2000-01-01T00:00:00Z", "expires_in": 30}
+        self.assertEqual(now + 7200, int(service._token_expiration(payload).timestamp()))
+        self.assertIsNone(service._proactive_refresh_reason(payload))
+        payload["access_token"] = "opaque"
+        self.assertEqual("scheduled", service._proactive_refresh_reason(payload))
+        self.assertAlmostEqual(now + 30, service._token_expiration(payload).timestamp(), delta=3)
+        self.assertAlmostEqual(now + 8 * 86400, service._token_expiration({}).timestamp(), delta=3)
+
+    def test_rejected_or_incomplete_refresh_cannot_replace_credentials_or_echo_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            service = self._build_service(root)
+            path = root / "data/oauth/codex/account.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"type": "codex", "access_token": "old", "refresh_token": "private-value"}
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            for value, status in [
+                ({"error": {"code": "invalid_grant", "message": "private-value"}}, 400),
+                ({"refresh_token": "incomplete"}, 200),
+            ]:
+                with (
+                    self.subTest(status=status),
+                    patch.object(
+                        service,
+                        "_request_with_proxy_warning_retry",
+                        return_value=FakeResponse(value, status_code=status, text="private-value"),
+                    ),
+                ):
+                    with self.assertRaises(ValueError) as error:
+                        service.refresh_auth_candidate("account.json", failed_access_token="old")
+                    self.assertNotIn("private-value", str(error.exception))
+                    self.assertEqual(payload, json.loads(path.read_text(encoding="utf-8")))
 
     def test_complete_login_exchanges_code_and_writes_codex_auth_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

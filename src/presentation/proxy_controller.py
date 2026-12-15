@@ -23,6 +23,7 @@ from ..services.proxy_service import ProxyErrorInfo
 from ..services.request_observation import RequestObservation
 from ..utils import resolve_client_ip
 from ..utils.local_time import now_local_datetime
+from .codex_request import CompressedRequestError, read_responses_json
 
 
 class ConfigManagerLike(Protocol):
@@ -428,10 +429,19 @@ class ProxyController:
             details=details,
             error_format=error_format,
         )
+        if code == "codex_image_quota_exhausted" and details and details.get("resets_at"):
+            payload["error"]["resets_at"] = details["resets_at"]
         response = jsonify(payload)
         for name, value in (response_headers or {}).items():
-            if str(name).lower() == "retry-after":
+            key = str(name).lower()
+            if key == "retry-after":
                 response.headers["Retry-After"] = str(value)
+            elif target_format == "openai_images" and key == "x-codex-imagegen-request-id":
+                response.headers[name] = str(value)
+            elif code == "codex_image_quota_exhausted" and (
+                key == "x-codex-active-limit" or key.startswith(("x-image-gen-", "x-imagegen-premium-"))
+            ):
+                response.headers[name] = str(value)
         self._log_downstream_response_trace_safe(
             trace_id=trace_id,
             status_code=status_code,
@@ -877,7 +887,20 @@ class ProxyController:
             if denial_response is not None:
                 return denial_response
 
-            raw_request_data = request.get_json(silent=True)
+            try:
+                raw_request_data = (
+                    read_responses_json()
+                    if resolved_target_format == "openai_responses"
+                    else request.get_json(silent=True)
+                )
+            except CompressedRequestError as exc:
+                return self._error_response(
+                    str(exc),
+                    exc.status,
+                    error_type="invalid_request_error",
+                    code="invalid_request_encoding",
+                    error_format=resolved_error_format,
+                )
             if raw_request_data is None:
                 request_data: dict[str, Any] = {}
             elif not isinstance(raw_request_data, dict):
@@ -1736,6 +1759,9 @@ class ProxyController:
             "moderation",
             "output_compression",
             "partial_images",
+            "n",
+            "frame_count",
+            "frame_duration_ms",
             "stream",
         ):
             value = str(request.form.get(field) or "").strip()
@@ -1743,9 +1769,15 @@ class ProxyController:
                 payload[field] = value
         if "stream" in payload:
             payload["stream"] = str(payload["stream"]).strip().lower() == "true"
+        for field in ("n", "frame_count", "frame_duration_ms", "output_compression"):
+            if field in payload:
+                try:
+                    payload[field] = int(payload[field])
+                except ValueError as exc:
+                    raise ValueError(f"Invalid integer for {field}") from exc
         if action == "edit":
             images = []
-            for field in ("image", "images"):
+            for field in ("image", "images", "image[]", "images[]"):
                 for uploaded_file in request.files.getlist(field):
                     data_url = self._uploaded_image_to_data_url(uploaded_file)
                     if data_url:
@@ -1777,6 +1809,7 @@ class ProxyController:
             "authorization",
             "host",
             "content-length",
+            "content-encoding",
             "connection",
             "keep-alive",
             "proxy-authenticate",

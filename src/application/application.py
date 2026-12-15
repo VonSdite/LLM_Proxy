@@ -214,7 +214,12 @@ class Application:
             client_ip = self._get_request_client_ip() or "-"
             requested_url = request.url
             model = None
-            if self._should_read_access_log_model() and (request.content_length or 0) > 0 and request.is_json:
+            if (
+                self._should_read_access_log_model()
+                and (request.content_length or 0) > 0
+                and request.is_json
+                and not request.headers.get("Content-Encoding")
+            ):
                 payload = request.get_json(silent=True)
                 if isinstance(payload, dict):
                     model = payload.get("model")
