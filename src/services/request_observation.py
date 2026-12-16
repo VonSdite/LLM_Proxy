@@ -9,7 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..proxy_core.encoder import encode_downstream_chunk
-from ..proxy_core.limits import ProxyInterrupted, protect_proxy_cleanup
+from ..proxy_core.limits import ProxyInterrupted, current_proxy_request, protect_proxy_cleanup
 from ..proxy_core.stream_frames import OBSERVATION_LIMIT, StreamEventTooLarge, StreamFrames
 from ..proxy_core.usage import create_usage_meta, merge_usage_meta, public_usage_meta
 from ..utils.local_time import now_local_datetime
@@ -100,6 +100,15 @@ class RequestObservation:
                 self.observe_payload(payload, received_at)
         if self.frames.skipped:
             self.measurable = False
+            # 大图可使最终输出超过统计缓冲区。只读编码器写出的事件名，避免再次解析整张图。
+            if self.source_format == "openai_responses" and len(chunk) > OBSERVATION_LIMIT:
+                prefix = chunk[:64]
+                if isinstance(prefix, bytes):
+                    prefix = prefix.decode("ascii", errors="ignore")
+                if prefix.startswith(
+                    ("event: response.completed\n", "event: response.done\n", "event: response.incomplete\n")
+                ):
+                    self.terminal = True
 
     def observe_payload(self, payload: dict[str, Any], received_at: float) -> None:
         kind = payload.get("type", "")
@@ -161,6 +170,11 @@ class RequestObservation:
             self.error_type = error_type
         if self.error_type or (outcome != "cancelled" and self.status_code is not None and self.status_code >= 400):
             outcome = "error"
+        # 成功请求缺少完成回调时仅采用最后一次成功上游明确报告的型号。
+        if outcome == "success" and not self.meta.get("response_model") and self.upstream_attempts:
+            last = self.upstream_attempts[-1]
+            if last.get("outcome") == "success":
+                self.meta["response_model"] = last.get("response_model")
         self._call_capture("finish", outcome)
         usage = public_usage_meta(self.meta)
         duration_ms = max(time.perf_counter() - self.started_at, 0) * 1000
@@ -253,6 +267,9 @@ class RequestObservation:
                         self.measurable = False
                     self._call_capture("feed", chunk)
                     yield chunk
+                    # WSGI 再次请求数据时，上一帧已经写出。发送中断仍按原流程取消。
+                    if self.terminal and (state := current_proxy_request.get()) is not None:
+                        state.terminal_written = True
                 exhausted = True
             except (ProxyInterrupted, StreamEventTooLarge) as exc:
                 if isinstance(exc, ProxyInterrupted):

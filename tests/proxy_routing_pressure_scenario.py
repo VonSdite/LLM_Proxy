@@ -349,6 +349,30 @@ def main():
                 "/provider",
             ]
             idle()
+            # 模拟客户端读到终止事件立即断开，此时代理尚在更新 OAuth 账号状态。
+            entered, release = Event(), Event()
+            save_success = auth.record_auth_file_success
+
+            def delayed_success(name):
+                entered.set()
+                release.wait(2)
+                save_success(name)
+
+            with patch.object(auth, "record_auth_file_success", delayed_success):
+                with request("via_codex", "afterdone", stream=True) as response:
+                    assert response.status_code == 200
+                    assert any(b"response.completed" in data for data in response.iter_content(chunk_size=None))
+                    assert entered.wait(1)
+                gevent.sleep(0.1)
+                release.set()
+                idle()
+            with app._db_connection_factory() as db:
+                row = db.execute(
+                    "SELECT outcome, response_model, total_tokens, auth_file_name, auth_account_id, upstream_attempts "
+                    "FROM request_logs ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+            assert tuple(row[:3]) == ("success", "test-codex", 5) and row[3] and row[4], tuple(row)
+            assert json.loads(row[5])[-1]["response_model"] == "test-codex"
             print("Mixed route pressure checks passed")
         finally:
             hold.set()

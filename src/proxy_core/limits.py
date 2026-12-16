@@ -50,6 +50,7 @@ class ProxyRequestState:
 
     limits: ProxyLimits
     cleaning: bool = False
+    terminal_written: bool = False
     interruption: str | None = None
 
 

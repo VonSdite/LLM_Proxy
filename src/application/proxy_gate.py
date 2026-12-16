@@ -96,6 +96,9 @@ class RequestGuard:
         """超时和断连可能同时触发，第二次中断不能打断第一次中断的资源回收。"""
         if self._owner is None or self._owner.dead or self.state.interruption is not None:
             return
+        # 客户端收到终止帧即可关闭连接。此时仍需结算账号与映射，保留总时限约束。
+        if reason == "client_disconnected" and self.state.terminal_written:
+            return
         self.state.interruption = reason
         if reason != "client_disconnected":
             # 总时限已到时，错误尾帧也不能无限等待下游接收。

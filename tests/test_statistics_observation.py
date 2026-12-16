@@ -38,6 +38,29 @@ class ObservationTests(unittest.TestCase):
         )
         self.app = Flask(__name__)
 
+    def test_oversize_responses_terminal_recognized_without_decoding_image(self):
+        self.observation.source_format = "openai_responses"
+        image = b"x" * 1_100_000
+        self.observation.feed(b'event: response.output_item.done\ndata: {"result":"' + image + b'"}\n\n')
+        self.assertFalse(self.observation.terminal)
+        self.observation.feed(b'event: response.completed\ndata: {"response":{"result":"' + image + b'"}}\n\n')
+        self.assertTrue(self.observation.terminal)
+        self.assertFalse(self.observation.measurable)
+
+    def test_success_without_completion_callback_uses_only_final_reported_model(self):
+        for reported, expected in (("actual", "actual"), (None, None)):
+            observation = RequestObservation(
+                lambda **row: self.rows.append(row),
+                started_at=100,
+                start_time=datetime(2026, 11, 13),
+                request_model="public",
+                is_model_mapping=True,
+            )
+            observation.record_attempt({"outcome": "error", "response_model": "earlier"})
+            observation.record_attempt({"outcome": "success", "target_model_id": "alias", "response_model": reported})
+            observation.finish("success", status_code=200)
+            self.assertEqual(expected, self.rows[-1]["response_model"])
+
     def test_stream_ttft_excludes_metadata_tps_includes_usage_tail_and_records_once(self):
         def chunks():
             self.clock = 101
