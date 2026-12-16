@@ -49,6 +49,12 @@ IP 列按当前表格已加载数据中最长地址的实际显示宽度与表�
 
 `request_logs.upstream_attempts` 保存上游调用的目标模型、响应模型、结果和 HTTP 状态。字段为空表示历史记录未采集调用明细，空数组表示已采集但没有可记录调用。JSON 统计迁移包版本为 6。
 
+### 对话生图
+
+每次上游尝试的 `image_calls` 最多保留 128 条图片调用摘要。Responses 流式事件和最终输出按调用 ID 去重，缺少 ID 时使用输出索引。仅声明图片工具的请求不显示生图行。型号取输出项的 `model`，缺省时使用 `response.tools` 中唯一明确的 `image_generation` 型号。多个候选或未提供型号时显示「型号未知」。质量和尺寸只显示输出项提供的具体值。完成、失败、已取消与未完成分别计次。
+
+`GET /api/request-logs` 对含有生图的请求返回 `image_calls`，各项包含 `model`、`quality`、`size` 和 `status`。界面在「响应模型」列下方合并相同结果。统计迁移 JSON 在 `upstream_attempts` 内保留这些字段，摘要不含提示词、图片内容或调用 ID。独立 Images 请求沿用单独的请求记录。响应模型分组、请求数和用量不因工具事件重复计算。
+
 ## 3. Token 与缓存
 
 - Token 使用上游报告的 usage；已包含在输出中的推理 Token 不重复相加。

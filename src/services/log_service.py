@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
 from ..application.app_context import AppContext
+from ..proxy_core.image_calls import normalize_image_calls
 from ..repositories import LogRepository
 from ..utils.local_time import normalize_local_datetime_text
 
@@ -21,12 +23,27 @@ class LogService:
         self._repository = repository
 
     @staticmethod
-    def _normalize_log_timestamps(log: dict[str, Any]) -> dict[str, Any]:
-        """统一请求日志时间字段格式。"""
+    def _format_request_log(log: dict[str, Any]) -> dict[str, Any]:
+        """统一请求时间格式，汇总各次上游尝试实际发生的图片调用。"""
         normalized = dict(log)
         normalized["start_time"] = normalize_local_datetime_text(normalized.get("start_time"))
         normalized["end_time"] = normalize_local_datetime_text(normalized.get("end_time"))
         normalized["created_at"] = normalize_local_datetime_text(normalized.get("created_at"))
+        attempts = normalized.get("upstream_attempts")
+        if isinstance(attempts, str) and '"image_calls"' in attempts:
+            try:
+                attempts = json.loads(attempts)
+            except ValueError:
+                attempts = None
+        if isinstance(attempts, list):
+            images = [
+                call
+                for attempt in attempts
+                if isinstance(attempt, dict)
+                for call in normalize_image_calls(attempt.get("image_calls"))
+            ]
+            if images:
+                normalized["image_calls"] = images
         return normalized
 
     def log_request(
@@ -343,7 +360,7 @@ class LogService:
                 sort_key=sort_key,
                 sort_direction=sort_direction,
             )
-            result["logs"] = [self._normalize_log_timestamps(log) for log in result.get("logs", [])]
+            result["logs"] = [self._format_request_log(log) for log in result.get("logs", [])]
             return result
         except Exception as exc:
             self._logger.error(f"Failed to get request logs: {exc}")
@@ -380,7 +397,7 @@ class LogService:
                 sort_key=sort_key,
                 sort_direction=sort_direction,
             )
-            return [self._normalize_log_timestamps(dict(row)) for row in rows]
+            return [self._format_request_log(dict(row)) for row in rows]
         except Exception as exc:
             self._logger.error(f"Failed to get all request logs: {exc}")
             return []

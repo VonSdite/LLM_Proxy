@@ -1259,6 +1259,8 @@ API Key 管理页始终提供顶层 `API Key` 导航项。`api_keys.enabled` 默
 
 控制器将路由结果中的映射标记传入 `RequestObservation`。上游调用的映射目标即使与请求 ID 相同也保留；直接调用省略该映射阶段。`upstream_rates` 查询对最终记录含映射目标、调用明细省略同名目标的历史记录按请求 ID 补齐分组键，原始记录与日聚合用量保持不变。
 
+`ObservedResponse` 为每次上游尝试独立维护 `ImageCalls`，在协议转换前从 Responses 工具声明、图片调用事件和最终输出收集型号与结果。每次最多保留 128 个调用，调用 ID 与输出索引只在内存中用于去重。仓储在 `upstream_attempts` 中按字段白名单保存图片摘要。`LogService` 将各次尝试的摘要汇总为请求级 `image_calls` 供请求明细显示。
+
 `RequestObservation` 使用请求范围的 `ContextVar` 注册上游调用记录器。`upstream_observation.ObservedResponse` 在 Provider、Codex OAuth 和 Claude OAuth 的实际调用处捕获记录器，在转换与 Hook 之前读取原始响应结果；流式读取在请求派发范围结束后仍使用捕获的记录器。各次重试、认证重试及模型映射切换独立计数。明确的 HTTP 错误和响应错误事件计失败，连接失败、超时、连接中断计异常，本地处理失败不计上游失败。成功后发生本地转换错误时保留原始成功结果。SSE、NDJSON 和纯文本流按对应协议识别完成；提前关闭单列中止。
 
 ```mermaid
@@ -1703,6 +1705,9 @@ sequenceDiagram
             Service->>Executor: close upstream response
             Service->>Observation: 提供已获取的 usage
         end
+    end
+    opt 上游 Responses 含图片调用
+        Observation->>Observation: 合并上游尝试中按图片调用去重的摘要
     end
     Observation->>NativeIO: 经 LogService 提交最终结果、性能与用量
     NativeIO->>SQLite: 请求明细、日统计与 Key 用量同事务提交

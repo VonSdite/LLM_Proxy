@@ -11,8 +11,9 @@ import requests
 from flask import Flask, Response
 from src.repositories import LogRepository, UserRepository
 from src.repositories.statistics_queries import REQUEST_TPS_REASON_SQL, REQUEST_TPS_SQL
+from src.services.log_service import LogService
 from src.services.request_observation import RequestObservation
-from src.services.upstream_observation import observe_response
+from src.services.upstream_observation import ObservedResponse, iter_upstream_events, observe_response
 from src.utils.database import create_connection_factory
 from src.utils.request_metrics import output_tps
 
@@ -250,6 +251,81 @@ class OverviewTests(unittest.TestCase):
         )
         values.update(changes)
         self.repo.insert(**values)
+
+    def test_image_tool_metadata_survives_sse_replay_and_statistics_migration(self):
+        attempts = []
+        tool = {"type": "image_generation", "model": "gpt-image-2-codex", "quality": "auto", "size": "auto"}
+        response = {"model": "gpt-6.3-astra", "tools": [tool]}
+        item = {
+            "type": "image_generation_call",
+            "id": "ig_1",
+            "status": "completed",
+            "quality": "low",
+            "size": "1254x1254",
+            "result": "x" * 1100000,
+            "revised_prompt": "private prompt",
+        }
+        frames = [
+            {"type": "response.created", "response": response},
+            {
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {"type": "image_generation_call", "id": "ig_1"},
+            },
+            {"type": "response.image_generation_call.completed", "item_id": "ig_1", "output_index": 1},
+            {"type": "response.output_item.done", "output_index": 1, "item": item},
+            {"type": "response.completed", "response": {**response, "output": [{"type": "message"}, item]}},
+        ]
+        raw = Mock(status_code=200)
+        raw.iter_content.return_value = [event(frame) for frame in frames]
+        observed = ObservedResponse(raw, attempts.append, "mapped", stream=True)
+        self.assertEqual(frames, [e.payload for e in iter_upstream_events(observed, "sse_json")])
+        self.assertEqual(1, len(attempts))
+        images = [{"model": tool["model"], "quality": "low", "size": "1254x1254", "status": "completed"}]
+        self.assertEqual(images, attempts[0]["image_calls"])
+        self.assertEqual(response["model"], attempts[0]["response_model"])
+        self.log(outcome="success", response_model=response["model"], upstream_attempts=attempts)
+        service = LogService(Mock(), self.repo)
+        logs = service.get_request_logs()
+        self.assertEqual(1, logs["total"])
+        self.assertEqual(images, logs["logs"][0]["image_calls"])
+        self.assertEqual(110, logs["logs"][0]["total_tokens"])
+        exported = self.repo.export_request_logs("2026-11-13", "2026-11-13")
+        self.assertNotIn("private prompt", str(exported))
+        self.assertLess(len(exported[0]["upstream_attempts"]), 500)
+        attempts[0]["image_calls"][0].update(result="discard", revised_prompt="discard")
+        exported[0]["upstream_attempts"] = json.dumps(attempts)
+        with self.factory() as conn:
+            conn.execute("DELETE FROM request_logs")
+        self.repo.import_request_logs(exported)
+        row = service.get_request_logs()["logs"][0]
+        self.assertEqual(images, row["image_calls"])
+        self.assertNotIn("discard", row["upstream_attempts"])
+
+    def test_image_declaration_alone_is_not_a_call_and_attempts_are_independent(self):
+        attempts = []
+        for payload in (
+            {"model": "chat", "tools": [{"type": "image_generation", "model": "unused"}], "output": []},
+            {
+                "model": "chat",
+                "output": [
+                    {"type": "image_generation_call", "id": "ig_a", "status": "failed"},
+                    {
+                        "type": "image_generation_call",
+                        "id": "ig_b",
+                        "status": "completed",
+                        "model": "reported",
+                        "quality": "high",
+                    },
+                ],
+            },
+        ):
+            raw = Mock(status_code=200)
+            raw.json.return_value = payload
+            ObservedResponse(raw, attempts.append, "target", stream=False).json()
+        self.assertNotIn("image_calls", attempts[0])
+        self.assertEqual([None, "reported"], [call["model"] for call in attempts[1]["image_calls"]])
+        self.assertEqual(["failed", "completed"], [call["status"] for call in attempts[1]["image_calls"]])
 
     def test_failed_mapping_keeps_last_attempt_target_in_logs_and_daily_usage(self):
         for targets in (("public",), ("target/a", "target/b")):

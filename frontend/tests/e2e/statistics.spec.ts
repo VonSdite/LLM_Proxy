@@ -1043,3 +1043,59 @@ test('请求、映射与响应模型分列，同名映射保留目标且筛选�
   await requestModel.click()
   await filteredRequest
 })
+
+test('请求明细在原响应模型下显示实际生图，按型号和结果合并', async ({ page }, testInfo) => {
+  await mockAdmin(page)
+  const image = {
+    model: 'gpt-image-2-codex',
+    quality: 'low',
+    size: '1254x1254',
+    status: 'completed',
+  }
+  const row = {
+    start_time: '2026-12-16 10:00:00',
+    username: 'demo',
+    ip_address: '192.0.2.10',
+    request_model: 'assistant',
+    target_model_id: 'gpt-6.3-astra',
+    response_model: 'gpt-6.3-astra',
+    outcome: 'success',
+    prompt_tokens: 1200,
+    completion_tokens: 48,
+    total_tokens: 1248,
+    cache_usage_status: 'known',
+    cache_read_input_tokens: 300,
+    cache_hit_rate: 0.25,
+    first_token_latency_ms: 900,
+    tps: 8,
+    duration_ms: 6000,
+  }
+  await page.route('**/api/request-logs?*', (route) =>
+    route.fulfill({
+      json: {
+        total: 3,
+        logs: [
+          { ...row, id: 1, image_calls: [image, image] },
+          {
+            ...row,
+            id: 2,
+            image_calls: [{ model: null, quality: null, size: null, status: 'failed' }],
+            outcome: 'error',
+            http_status: 502,
+          },
+          { ...row, id: 3 },
+        ],
+      },
+    }),
+  )
+  await page.goto('/statistics')
+  await page.getByRole('tab', { name: '请求明细', exact: true }).click()
+  const cell = page.getByRole('cell').filter({ hasText: 'gpt-image-2-codex' })
+  await expect(cell).toContainText('gpt-6.3-astra')
+  await expect(cell).toContainText('生图 gpt-image-2-codex · low · 1254×1254 × 2')
+  await expect(page.getByText('生图 型号未知 · 失败')).toBeVisible()
+  await expect(page.getByText('生图', { exact: true })).toHaveCount(2)
+  expect(await cell.evaluate((node) => node.clientWidth)).toBeGreaterThan(260)
+  await page.setViewportSize({ width: 2100, height: 820 })
+  await page.getByRole('table').screenshot({ path: testInfo.outputPath('image-calls.png') })
+})

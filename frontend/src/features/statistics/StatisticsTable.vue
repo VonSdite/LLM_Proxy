@@ -5,6 +5,7 @@ import { UiTable, UiBadge, UiButton, UiTooltip, type TableSort } from '@/compone
 import { number } from '@/features/shared/format'
 import {
   cacheRate,
+  imageSummaries,
   duration,
   metric,
   percent,
@@ -68,6 +69,12 @@ const upstreamTotal = computed(() => upstreamSummary(props.rows))
       <span class="statistics-model-name" :class="{ muted: !row.response_model }">
         {{ row.response_model || '未知' }}
       </span>
+      <template v-if="view === 'logs' && row.image_calls?.length">
+        <span v-for="label in imageSummaries(row)" :key="label" class="statistics-image-call muted">
+          <span class="statistics-image-label">生图</span>
+          {{ label }}
+        </span>
+      </template>
     </template>
     <template #cell-username="{ row }">
       <span :class="{ muted: !row.username || row.username === '-' }">
@@ -214,6 +221,19 @@ const upstreamTotal = computed(() => upstreamSummary(props.rows))
 .statistics-model-name {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.statistics-image-call {
+  display: block;
+  margin-top: var(--space-1);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.statistics-image-label {
+  color: var(--link);
+  white-space: nowrap;
 }
 
 .statistics-rate {

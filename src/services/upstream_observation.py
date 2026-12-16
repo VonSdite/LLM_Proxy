@@ -10,6 +10,7 @@ import requests
 
 from ..external.stream_probe import iter_stream_bytes
 from ..proxy_core.decoders import decode_stream_events
+from ..proxy_core.image_calls import ImageCalls
 from ..proxy_core.limits import ProxyInterrupted
 from ..proxy_core.stream_frames import OBSERVATION_LIMIT, StreamEventTooLarge, StreamFrames
 from .proxy_transport_gateway import ProxyTransportGateway
@@ -40,6 +41,7 @@ class ObservedResponse:
         self.stream_format = stream_format
         self.done = False
         self.model = None
+        self.images = ImageCalls()
         self.frames = StreamFrames(ndjson=stream_format == "ndjson", max_bytes=OBSERVATION_LIMIT, observe=True)
         if response.status_code >= 400:
             self.finish("error")
@@ -53,12 +55,14 @@ class ObservedResponse:
         if self.done:
             return
         self.done = True
+        images = self.images.summary()
         self.record(
             {
                 "target_model_id": self.target_model,
                 "actual_request_model": self.actual_model,
                 "upstream_protocol": self.upstream_protocol,
                 "response_model": self.model,
+                **({"image_calls": images} if images else {}),
                 "outcome": outcome,
                 "http_status": self.response.status_code,
             }
@@ -74,6 +78,7 @@ class ObservedResponse:
         if isinstance(model, str):
             self.model = model
         kind = payload.get("type") or event_name
+        self.images.observe(payload, kind)
         if (
             payload.get("error")
             or nested.get("error")

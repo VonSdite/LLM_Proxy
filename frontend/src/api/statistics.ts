@@ -20,7 +20,14 @@ export interface StatisticsFilters {
   response_model: string[]
   ip_address: string[]
 }
+export interface ImageCall {
+  model: string | null
+  quality: string | null
+  size: string | null
+  status: 'completed' | 'failed' | 'cancelled' | 'incomplete'
+}
 export interface UsageRow {
+  image_calls?: ImageCall[]
   id?: number
   api_key_id?: number
   username?: string

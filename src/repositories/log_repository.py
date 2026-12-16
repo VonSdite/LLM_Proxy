@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
+from ..proxy_core.image_calls import normalize_image_calls
 from ..utils.database import ConnectionFactory, SQLiteCursor, SQLiteRow, database_operation
 from ..utils.local_time import (
     ensure_local_datetime,
@@ -1576,6 +1577,8 @@ class LogRepository:
                         ),
                     }
                 )
+                if images := normalize_image_calls(attempt.get("image_calls")):
+                    normalized[-1]["image_calls"] = images
             attempts = json.dumps(normalized, ensure_ascii=False)
         values["upstream_attempts"] = attempts
         return values

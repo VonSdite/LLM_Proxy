@@ -2,6 +2,23 @@ import type { StatisticsFilters, StatisticsView, UsageRow } from '@/api/statisti
 import type { TableColumn } from '@/components/ui'
 import { number } from '@/features/shared/format'
 
+export function imageSummaries(row: UsageRow) {
+  const groups = new Map<string, number>()
+  const states = { completed: '', failed: '失败', cancelled: '已取消', incomplete: '未完成' }
+  for (const call of row.image_calls ?? []) {
+    const label = [
+      call.model || '型号未知',
+      call.quality,
+      call.size?.replace('x', '×'),
+      states[call.status],
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    groups.set(label, (groups.get(label) ?? 0) + 1)
+  }
+  return Array.from(groups, ([label, count]) => (count > 1 ? label + ' × ' + count : label))
+}
+
 export function dateInput(date: Date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
@@ -377,7 +394,15 @@ export const columnsByView: Record<StatisticsView, TableColumn[]> = {
     ip,
     { ...requestModel, width: 152, maxWidth: 400, grow: 1 },
     { ...targetModel, width: 184, maxWidth: 560, grow: 2 },
-    { ...responseModel, width: 152, maxWidth: 400, grow: 1 },
+    {
+      ...responseModel,
+      width: 152,
+      maxWidth: 400,
+      grow: 1,
+      help:
+        responseModel.help +
+        ' 生图行显示上游报告的图片型号、质量和尺寸。相同结果合并计次，工具声明本身不计次。',
+    },
     {
       key: 'outcome',
       label: '结果',
@@ -465,6 +490,13 @@ export function statisticsColumns(rows: UsageRow[], view: StatisticsView): Table
   const footer: Record<string, string | number | undefined> | undefined = totals(rows, view)
   const columns = columnsByView[view]
   return columns.map((column) => {
+    if (
+      view === 'logs' &&
+      column.key === 'response_model' &&
+      rows.some((row) => row.image_calls?.length)
+    ) {
+      return { ...column, minWidth: 284, maxWidth: undefined }
+    }
     if (column.align !== 'right') return column.grow ? { ...column, maxWidth: undefined } : column
     const values = rows.map((row) => {
       if (column.key === 'cache_hit_rate')

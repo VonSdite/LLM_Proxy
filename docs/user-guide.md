@@ -449,7 +449,7 @@ oauth:
 
 #### 原生生图与独立图片接口
 
-Codex 声明 `image_gen.imagegen` 或 Code Mode 的 `image_gen__imagegen` 时，代理保留客户端工具、Lite 标记和独立图片请求。客户端选择生成或编辑，并负责保存文件、向模型提供路径。官方 Codex 0.177.3 使用 `gpt-image-2` 发起图片请求，默认在客户端 `$CODEX_HOME/generated_images/` 下按线程保存。
+Codex 声明 `image_gen.imagegen` 或 Code Mode 的 `image_gen__imagegen` 时，代理保留客户端工具、Lite 标记和独立图片请求。客户端选择生成或编辑，并负责保存文件、向模型提供路径。官方 Codex 0.177.3 的独立图片工具使用 `gpt-image-2` 发起图片请求，默认在客户端 `$CODEX_HOME/generated_images/` 下按线程保存。
 
 | 请求 | 输入内容 | Codex 上游 |
 | --- | --- | --- |
@@ -476,9 +476,20 @@ Codex 声明 `image_gen.imagegen` 或 Code Mode 的 `image_gen__imagegen` 时，
 
 - Codex OAuth 的 Lite 请求保留 Lite 标记、`additional_tools` 和 `reasoning.context`，使用客户端声明的工具。客户端未注册原生生图工具时，可直接调用上面的 Images 接口。
 - 标准 `/v1/responses` 请求缺少客户端生图工具时，代理按默认图片模型补齐 `image_generation`。自动添加的工具使用 `action=generate`，客户端明确指定的动作和型号保持原值。Free 账号、名称以 `spark` 结尾的模型和空图片模型目录跳过自动添加。
+- 在「统计 → 请求明细」中，Responses 对话里实际发生的生图调用显示在响应模型下方。型号优先取图片输出项，其次取上游声明的唯一图片工具型号。未报告或无法区分时显示「型号未知」。质量和尺寸取自图片输出项。同一条请求内相同的结果合并计次，主模型筛选、请求数和 Token 统计保持原口径。历史记录缺少这些字段时只显示原响应模型。
 - 图片结果由客户端接收和保存。需要编辑指定参考图时，使用 `/v1/images/edits`。
 
 `/v1/responses` 和 `/v1/responses/compact` 支持 `Content-Encoding: zstd` 的单帧 JSON。压缩前后请求体各限 256 MiB，解压窗口上限 128 MiB。Python 3.12 和 3.13 使用依赖 `backports.zstd`，Python 3.14 及以上使用标准库。
+
+#### 指定图片模型
+
+「OAuth → Codex → 模型目录 → 图片模型」中的「设为默认」适用于省略 `model` 的独立图片请求，以及代理自动添加的标准 Responses 图片工具。Codex Lite 对话的生图工具由上游决定，Codex 0.177.3 独立图片工具显式发送 `gpt-image-2`，这两种调用都不会随代理默认值切换。
+
+需要按次选择时，在 Codex 中明确要求它通过本机代理的 `POST /v1/images/generations` 发送 JSON，并指定图片目录中的 `model`，例如 `gpt-image-2.6-flare`。可以这样发给 Codex，地址和文件名按实际需要调整。
+
+> 调用 http://127.0.0.1:8080/v1/images/generations，model 设为 gpt-image-2.6-flare，prompt 为「白底青色树叶图标」。将返回的 data[0].b64_json 解码保存为 leaf.png，报告响应里的 model。若请求失败，请直接报告错误，避免改用其他模型。
+
+代理按请求型号转发，上游实际提供的型号受账号权限和服务端路由影响。独立图片请求单独计入请求明细，响应未提供型号时使用请求型号。
 
 ### 2. 生成 OAuth 认证文件
 
