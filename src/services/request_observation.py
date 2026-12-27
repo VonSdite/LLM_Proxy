@@ -19,6 +19,22 @@ from .upstream_observation import attempt_recorder
 LOGGER = logging.getLogger("app")
 
 
+def _error_message(payload: dict[str, Any]) -> str | None:
+    """只提取协议中的错误文本，避免把请求、输出或完整错误对象写入统计。"""
+    response = payload.get("response")
+    error = payload.get("error")
+    if not error and isinstance(response, dict):
+        error = response.get("error")
+    if isinstance(error, str) and error.strip():
+        return error.strip()
+    details = error if isinstance(error, dict) else {}
+    for field in ("message", "detail", "error_description", "code", "type"):
+        for value in (details.get(field), payload.get(field) if field != "type" else None):
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
 class RequestObservation:
     """一次客户端请求只提交一条记录，跨内部重试共享计时起点。"""
 
@@ -43,6 +59,7 @@ class RequestObservation:
         self.measurable = True
         self.terminal = False
         self.error_type = None
+        self.error_message = None
         self.status_code = None
         self.stream = False
         self.finished = False
@@ -116,6 +133,7 @@ class RequestObservation:
         status = response.get("status") if isinstance(response, dict) else payload.get("status")
         if payload.get("error") or kind in {"error", "response.failed"} or status == "failed":
             self.error_type = "stream_error"
+            self.error_message = _error_message(payload) or self.error_message
         if kind in {
             "message_stop",
             "response.completed",
@@ -160,7 +178,14 @@ class RequestObservation:
                 self.first_at = received_at
 
     @protect_proxy_cleanup()
-    def finish(self, outcome: str, *, status_code: int | None = None, error_type: str | None = None) -> None:
+    def finish(
+        self,
+        outcome: str,
+        *,
+        status_code: int | None = None,
+        error_type: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
         if self.finished:
             return
         self.finished = True
@@ -210,6 +235,7 @@ class RequestObservation:
             http_status=self.status_code,
             upstream_attempts=self.upstream_attempts,
             error_type=self.error_type,
+            error_message=(error_message or self.error_message) if outcome == "error" else None,
             is_stream=self.stream,
             duration_ms=duration_ms,
             first_token_latency_ms=(
@@ -226,17 +252,29 @@ class RequestObservation:
         if exc.cancelled:
             self.finish("success" if self.terminal else "cancelled", status_code=self.status_code or 499)
         else:
-            self.finish("error", status_code=self.status_code or 504, error_type=exc.reason)
+            self.finish(
+                "error",
+                status_code=self.status_code or 504,
+                error_type=exc.reason,
+                error_message="Proxy request deadline exceeded",
+            )
 
     def wrap(self, response: Any, source_format: str) -> Any:
         self.status_code = response.status_code
         self.source_format = source_format
         self.stream = "text/event-stream" in response.content_type.lower()
         if not self.stream:
-            self._call_capture("feed", response.get_data())
-            payload = response.get_json(silent=True)
-            if isinstance(payload, dict) and payload.get("error"):
-                self.error_type = "response_error"
+            body = response.get_data()
+            self._call_capture("feed", body)
+            http_error = self.status_code >= 400
+            payload = response.get_json(silent=True, force=http_error)
+            if isinstance(payload, dict):
+                if payload.get("error"):
+                    self.error_type = "response_error"
+                if http_error or self.error_type:
+                    self.error_message = _error_message(payload)
+            elif http_error and response.mimetype == "text/plain":
+                self.error_message = body[:4096].decode("utf-8", errors="replace")
             self.finish("success")
             return response
         original = response.response
@@ -281,7 +319,7 @@ class RequestObservation:
                 else:
                     error_type = "stream_event_too_large"
                     message = str(exc)
-                    self.finish("error", error_type=error_type)
+                    self.finish("error", error_type=error_type, error_message=message)
                     if self.terminal:
                         return
                 # 已提交首帧时使用原协议结束流，代理本地限制不参与上游重试。
@@ -297,8 +335,9 @@ class RequestObservation:
                     yield encode_downstream_chunk(error, source_format)
             except GeneratorExit:
                 raise
-            except BaseException:
+            except BaseException as exc:
                 failed = True
+                self.error_message = self.error_message or str(exc)
                 raise
             finally:
                 try:

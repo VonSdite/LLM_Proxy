@@ -135,6 +135,41 @@ class ObservationTests(unittest.TestCase):
         self.assertIsNone(self.rows[-1]["tps"])
         self.assertEqual("unsuccessful", self.rows[-1]["tps_unavailable_reason"])
 
+    def test_nested_stream_error_keeps_sent_status_and_only_message(self):
+        chunk = event(
+            {
+                "type": "response.failed",
+                "response": {"status": "failed", "error": {"message": "Quota exceeded"}, "input": "private"},
+            }
+        )
+        response = self.observation.wrap(Response(iter([chunk]), content_type="text/event-stream"), "openai_responses")
+        self.assertEqual(chunk, response.get_data())
+        response.close()
+        self.assertEqual(1, len(self.rows))
+        self.assertEqual("Quota exceeded", self.rows[0]["error_message"])
+        self.assertEqual(200, self.rows[0]["http_status"])
+        self.assertEqual("stream_error", self.rows[0]["error_type"])
+
+    def test_nonstream_errors_only_capture_error_text(self):
+        for status, mime, body, expected in (
+            (404, "application/json", '{"error":{"message":"Model not found","input":"private"}}', "Model not found"),
+            (200, "application/json", '{"error":"Invalid model"}', "Invalid model"),
+            (403, "application/json", '{"message":"Access denied"}', "Access denied"),
+            (429, "application/json", '{"error":{"type":"rate_limit_exceeded"}}', "rate_limit_exceeded"),
+            (400, "application/json", '{"error":{"detail":"Missing model"}}', "Missing model"),
+            (502, "text/plain", "Bad gateway", "Bad gateway"),
+            (503, "text/html", "<html>private</html>", None),
+            (400, "application/json", '{"error":{"details":"private"}}', None),
+            (200, "application/json", '{"message":"private"}', None),
+        ):
+            with self.subTest(body=body):
+                observer = RequestObservation(
+                    lambda **row: self.rows.append(row), started_at=100, start_time=datetime.now()
+                )
+                response = observer.wrap(Response(body, status=status, mimetype=mime), "openai_chat")
+                self.assertEqual(body, response.get_data(as_text=True))
+                self.assertEqual(expected, self.rows[-1]["error_message"])
+
     def test_custom_tool_stream_ttft_and_full_duration_tps(self):
         def chunks():
             self.clock = 101
@@ -274,6 +309,44 @@ class OverviewTests(unittest.TestCase):
         )
         values.update(changes)
         self.repo.insert(**values)
+
+    def test_failure_message_is_bounded_redacted_and_migrates_with_request(self):
+        service = LogService(Mock(), self.repo)
+        message = (
+            "Invalid model. Cookie: a=demoSecret0; b=demoSecret6\nAuthorization: Bearer demoSecret1, api_key=demoSecret2 "
+            "https://user:demoSecret3@example.com/?access_token=demoSecret4 sk-demoSecret5 " + "长" * 1100
+        )
+        service.log_request(
+            request_model="public",
+            response_model=None,
+            total_tokens=0,
+            start_time=datetime(2026, 11, 13),
+            outcome="error",
+            http_status=404,
+            error_type="response_error",
+            error_message=message,
+        )
+        row = service.get_request_logs()["logs"][0]
+        self.assertTrue(row["error_message"].startswith("Invalid model."))
+        self.assertNotIn("demoSecret", row["error_message"])
+        self.assertEqual(1000, len(row["error_message"]))
+        self.assertEqual(row["error_message"], service.get_all_request_logs()[0]["error_message"])
+        exported = self.repo.export_request_logs("2026-11-13", "2026-11-13")
+        self.assertEqual(row["error_message"], exported[0]["error_message"])
+        with self.factory() as conn:
+            conn.execute("DELETE FROM request_logs")
+        self.repo.import_request_logs(exported)
+        self.assertEqual(row["error_message"], service.get_request_logs()["logs"][0]["error_message"])
+
+    def test_old_and_successful_requests_have_no_failure_message(self):
+        self.log(outcome="error", http_status=502, error_type="upstream_error")
+        with self.factory() as conn:
+            conn.execute("ALTER TABLE request_logs DROP COLUMN error_message")
+        self.repo = LogRepository(self.factory)
+        old = self.repo.get_logs()["logs"][0]
+        self.assertEqual((502, "upstream_error", None), (old["http_status"], old["error_type"], old["error_message"]))
+        self.log(outcome="success", error_message="Earlier retry failed")
+        self.assertEqual([None, None], [row["error_message"] for row in self.repo.get_logs()["logs"]])
 
     def test_image_tool_metadata_survives_sse_replay_and_statistics_migration(self):
         attempts = []

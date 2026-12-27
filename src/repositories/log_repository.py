@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
@@ -27,6 +28,32 @@ from .statistics_queries import (
     upstream_rates,
     usage_outcomes,
 )
+
+_UPDATE_OBSERVATION = """
+    UPDATE request_logs SET
+        outcome = :outcome, http_status = :http_status, error_type = :error_type, error_message = :error_message,
+        is_stream = :is_stream, duration_ms = :duration_ms, first_token_latency_ms = :first_token_latency_ms,
+        tps = :tps, tps_unavailable_reason = :tps_unavailable_reason, upstream_attempts = :upstream_attempts
+    WHERE id = :id
+"""
+
+
+def _normalize_error_message(value: Any) -> str | None:
+    """实时记录和迁移导入共用长度限制，遮盖错误文本中常见的认证信息。"""
+    if not isinstance(value, str):
+        return None
+    text = value[:4096].strip().encode("utf-8", errors="replace").decode("utf-8")
+    text = re.sub(r"(?i)(://)[^/\s@]+@", r"\1[redacted]@", text)
+    text = re.sub(r"(?i)\b(cookie|set-cookie):[^\r\n]+", r"\1: [redacted]", text)
+    text = re.sub(r"""(?i)\b(bearer|basic)\s+[^\s,;"']+""", r"\1 [redacted]", text)
+    text = re.sub(
+        r"""(?i)(\b(?:api[ _-]?key|(?:access_|refresh_|id_)?token|password|(?:client_)?secret|authorization)|[?&]key)"""
+        r"""["']?\s*[:=]\s*["']?(?:bearer |basic )?[^\s,;&"']+""",
+        r"\1=[redacted]",
+        text,
+    )
+    text = re.sub(r"\bsk-[\w*-]+", "[redacted]", text)
+    return text[:997] + "..." if len(text) > 1000 else text or None
 
 
 class LogRepository:
@@ -197,6 +224,7 @@ class LogRepository:
                 "outcome": "TEXT",
                 "http_status": "INTEGER",
                 "error_type": "TEXT",
+                "error_message": "TEXT",
                 "is_stream": "INTEGER",
                 "duration_ms": "REAL",
                 "first_token_latency_ms": "REAL",
@@ -370,6 +398,7 @@ class LogRepository:
         tps: float | None = None,
         tps_unavailable_reason: str | None = None,
         upstream_attempts: list[dict[str, Any]] | None = None,
+        error_message: str | None = None,
     ) -> int | None:
         """写入单条请求日志，并同步更新日聚合统计。"""
         start_time_value = ensure_local_datetime(start_time)
@@ -429,10 +458,7 @@ class LogRepository:
             )
             log_id = cursor.lastrowid
             observation = self._normalize_observation(locals())
-            cursor.execute(
-                "UPDATE request_logs SET outcome = ?, http_status = ?, error_type = ?, is_stream = ?, duration_ms = ?, first_token_latency_ms = ?, tps = ?, tps_unavailable_reason = ?, upstream_attempts = ? WHERE id = ?",
-                (*observation.values(), log_id),
-            )
+            cursor.execute(_UPDATE_OBSERVATION, {**observation, "id": log_id})
             stat_date = format_local_date(start_time_value)
             cursor.execute(
                 """
@@ -974,7 +1000,7 @@ class LogRepository:
                        l.total_tokens, l.prompt_tokens, l.completion_tokens, l.usage_status,
                        l.cache_read_input_tokens, l.cache_creation_input_tokens, l.cache_usage_status,
                        l.auth_file_name, l.auth_account_id, l.estimated_cost_usd,
-                       l.outcome, l.http_status, l.error_type, l.is_stream, l.duration_ms, l.first_token_latency_ms, {REQUEST_TPS_SQL} AS tps, {REQUEST_TPS_REASON_SQL} AS tps_unavailable_reason, l.upstream_attempts,
+                       l.outcome, l.http_status, l.error_type, l.error_message, l.is_stream, l.duration_ms, l.first_token_latency_ms, {REQUEST_TPS_SQL} AS tps, {REQUEST_TPS_REASON_SQL} AS tps_unavailable_reason, l.upstream_attempts,
                        CASE WHEN l.cache_usage_status = 'known' THEN l.prompt_tokens ELSE 0 END
                            as cache_known_prompt_tokens,
                        CASE
@@ -1045,7 +1071,7 @@ class LogRepository:
                        l.total_tokens, l.prompt_tokens, l.completion_tokens, l.usage_status,
                        l.cache_read_input_tokens, l.cache_creation_input_tokens, l.cache_usage_status,
                        l.auth_file_name, l.auth_account_id, l.estimated_cost_usd,
-                       l.outcome, l.http_status, l.error_type, l.is_stream, l.duration_ms, l.first_token_latency_ms, {REQUEST_TPS_SQL} AS tps, {REQUEST_TPS_REASON_SQL} AS tps_unavailable_reason, l.upstream_attempts,
+                       l.outcome, l.http_status, l.error_type, l.error_message, l.is_stream, l.duration_ms, l.first_token_latency_ms, {REQUEST_TPS_SQL} AS tps, {REQUEST_TPS_REASON_SQL} AS tps_unavailable_reason, l.upstream_attempts,
                        CASE WHEN l.cache_usage_status = 'known' THEN l.prompt_tokens ELSE 0 END
                            as cache_known_prompt_tokens,
                        CASE
@@ -1111,7 +1137,7 @@ class LogRepository:
                     l.auth_file_name,
                     l.auth_account_id,
                     l.estimated_cost_usd,
-                    l.outcome, l.http_status, l.error_type, l.is_stream, l.duration_ms, l.first_token_latency_ms, {REQUEST_TPS_SQL} AS tps, {REQUEST_TPS_REASON_SQL} AS tps_unavailable_reason, l.upstream_attempts,
+                    l.outcome, l.http_status, l.error_type, l.error_message, l.is_stream, l.duration_ms, l.first_token_latency_ms, {REQUEST_TPS_SQL} AS tps, {REQUEST_TPS_REASON_SQL} AS tps_unavailable_reason, l.upstream_attempts,
                     l.start_time,
                     l.end_time,
                     l.created_at
@@ -1308,26 +1334,7 @@ class LogRepository:
                         row["created_at"],
                     ),
                 )
-                cursor.execute(
-                    "UPDATE request_logs SET outcome = ?, http_status = ?, error_type = ?, is_stream = ?, duration_ms = ?, first_token_latency_ms = ?, tps = ?, tps_unavailable_reason = ?, upstream_attempts = ? WHERE id = ?",
-                    (
-                        *[
-                            row[key]
-                            for key in (
-                                "outcome",
-                                "http_status",
-                                "error_type",
-                                "is_stream",
-                                "duration_ms",
-                                "first_token_latency_ms",
-                                "tps",
-                                "tps_unavailable_reason",
-                                "upstream_attempts",
-                            )
-                        ],
-                        cursor.lastrowid,
-                    ),
-                )
+                cursor.execute(_UPDATE_OBSERVATION, {**row, "id": cursor.lastrowid})
                 inserted_count += 1
 
         return {
@@ -1537,6 +1544,7 @@ class LogRepository:
             "outcome": outcome,
             "http_status": status,
             "error_type": str(row.get("error_type") or "")[:120] or None,
+            "error_message": _normalize_error_message(row.get("error_message")) if outcome == "error" else None,
             "is_stream": int(stream) if stream is not None else None,
         }
         for key in ("duration_ms", "first_token_latency_ms", "tps"):

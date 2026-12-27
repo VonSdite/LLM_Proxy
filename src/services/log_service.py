@@ -74,6 +74,7 @@ class LogService:
         tps: float | None = None,
         tps_unavailable_reason: str | None = None,
         upstream_attempts: list[dict[str, Any]] | None = None,
+        error_message: str | None = None,
     ) -> int | None:
         """记录一次请求日志。"""
         try:
@@ -98,6 +99,7 @@ class LogService:
                 outcome=outcome,
                 http_status=http_status,
                 error_type=error_type,
+                error_message=error_message,
                 is_stream=is_stream,
                 duration_ms=duration_ms,
                 first_token_latency_ms=first_token_latency_ms,

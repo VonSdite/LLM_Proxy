@@ -6,6 +6,20 @@
       "index.html"
     ]
   },
+  "_FailureBadge-Cjd98isv.css": {
+    "file": "assets/FailureBadge-Cjd98isv.css",
+    "src": "_FailureBadge-Cjd98isv.css"
+  },
+  "_FailureBadge-D906mn4c.js": {
+    "file": "assets/FailureBadge-D906mn4c.js",
+    "name": "FailureBadge",
+    "imports": [
+      "index.html"
+    ],
+    "css": [
+      "assets/FailureBadge-Cjd98isv.css"
+    ]
+  },
   "_FeatureSettings-BZN7dv-S.js": {
     "file": "assets/FeatureSettings-BZN7dv-S.js",
     "name": "FeatureSettings",
@@ -49,6 +63,14 @@
     "file": "assets/ModelPermissionPicker-Dy0j3TJK.css",
     "src": "_ModelPermissionPicker-Dy0j3TJK.css"
   },
+  "_ModelTestResult-DvpMNjMu.js": {
+    "file": "assets/ModelTestResult-DvpMNjMu.js",
+    "name": "ModelTestResult",
+    "imports": [
+      "index.html",
+      "_FailureBadge-D906mn4c.js"
+    ]
+  },
   "_ProxySettings-CElo2zzp.css": {
     "file": "assets/ProxySettings-CElo2zzp.css",
     "src": "_ProxySettings-CElo2zzp.css"
@@ -69,13 +91,6 @@
     "imports": [
       "index.html",
       "_useLifetime-BlcsmgTG.js"
-    ]
-  },
-  "_modelTestHelp-BYW0vm0W.js": {
-    "file": "assets/modelTestHelp-BYW0vm0W.js",
-    "name": "modelTestHelp",
-    "imports": [
-      "index.html"
     ]
   },
   "_order-EC_Y1qbP.js": {
@@ -119,7 +134,7 @@
     ]
   },
   "index.html": {
-    "file": "assets/index-i0L1A40J.js",
+    "file": "assets/index-BvsJpjfi.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -136,7 +151,7 @@
       "src/pages/LoginPage.vue"
     ],
     "css": [
-      "assets/index-BFXAC3Qe.css"
+      "assets/index-CSsJE6FT.css"
     ]
   },
   "src/app/ExtensionPageHost.vue": {
@@ -199,7 +214,7 @@
     ]
   },
   "src/pages/ModelMappingsPage.vue": {
-    "file": "assets/ModelMappingsPage-C61_MC0u.js",
+    "file": "assets/ModelMappingsPage-Dj0imnUv.js",
     "name": "ModelMappingsPage",
     "src": "src/pages/ModelMappingsPage.vue",
     "isDynamicEntry": true,
@@ -211,12 +226,12 @@
       "_order-EC_Y1qbP.js",
       "_useDraftChanges--bxXeDY7.js",
       "_useLifetime-BlcsmgTG.js",
-      "_modelTestHelp-BYW0vm0W.js",
+      "_ModelTestResult-DvpMNjMu.js",
       "_DesensitizationHelp-u9d50GuR.js",
       "_JsonImportDialog--Mcq-dml.js"
     ],
     "css": [
-      "assets/ModelMappingsPage-MlJPaCiA.css"
+      "assets/ModelMappingsPage-C6pNDBu5.css"
     ]
   },
   "src/pages/OAuthPage.vue": {
@@ -237,13 +252,13 @@
     ]
   },
   "src/pages/ProvidersPage.vue": {
-    "file": "assets/ProvidersPage-C1oIhrV5.js",
+    "file": "assets/ProvidersPage-C1jBd40b.js",
     "name": "ProvidersPage",
     "src": "src/pages/ProvidersPage.vue",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_modelTestHelp-BYW0vm0W.js",
+      "_ModelTestResult-DvpMNjMu.js",
       "_useRequest-CEAD-U-a.js",
       "_format-m8eyupno.js",
       "_useToggle-DwJ1LO_V.js",
@@ -255,7 +270,7 @@
       "_DesensitizationHelp-u9d50GuR.js"
     ],
     "css": [
-      "assets/ProvidersPage-D4hWD-yz.css"
+      "assets/ProvidersPage-BLHXHQ3N.css"
     ]
   },
   "src/pages/SettingsPage.vue": {
@@ -274,7 +289,7 @@
     ]
   },
   "src/pages/StatisticsPage.vue": {
-    "file": "assets/StatisticsPage-C7zPcdAf.js",
+    "file": "assets/StatisticsPage-DS1704dA.js",
     "name": "StatisticsPage",
     "src": "src/pages/StatisticsPage.vue",
     "isDynamicEntry": true,
@@ -282,10 +297,11 @@
       "index.html",
       "_useRequest-CEAD-U-a.js",
       "_format-m8eyupno.js",
-      "_JsonImportDialog--Mcq-dml.js"
+      "_JsonImportDialog--Mcq-dml.js",
+      "_FailureBadge-D906mn4c.js"
     ],
     "css": [
-      "assets/StatisticsPage-DnEtPG5w.css"
+      "assets/StatisticsPage-wERIO2tO.css"
     ]
   },
   "src/pages/UsersPage.vue": {

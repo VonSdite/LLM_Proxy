@@ -102,9 +102,6 @@ defineExpose({ test, cancel })
       />
     </div>
     <UiButton size="sm" :loading="busy" :disabled="disabled || !model" @click="test">测试</UiButton>
-    <span v-if="!busy && result && !result.available" class="danger target-test-error">
-      {{ result.error || '上游未返回详细错误，请检查地址、认证与代理后重试。' }}
-    </span>
     <UiAlert v-if="unsupported" variant="info">{{ unsupported }}</UiAlert>
   </div>
 </template>
@@ -115,13 +112,6 @@ defineExpose({ test, cancel })
   flex-wrap: wrap;
   gap: var(--space-2);
   justify-content: center;
-}
-
-.target-test-error {
-  flex-basis: 100%;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  text-align: center;
 }
 
 .target-test-entry {

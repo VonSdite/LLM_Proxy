@@ -55,6 +55,7 @@ export interface UsageRow {
   outcome?: 'success' | 'error' | 'cancelled' | null
   http_status?: number | null
   error_type?: string | null
+  error_message?: string | null
   is_stream?: boolean | number | null
   duration_ms?: number | null
   first_token_latency_ms?: number | null

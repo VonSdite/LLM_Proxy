@@ -858,6 +858,7 @@ test('失败与未知用量保持独立，无样本的趋势不显示零命中�
             outcome: 'error',
             http_status: 502,
             error_type: 'upstream_error',
+            error_message: 'Model endpoint unavailable',
             usage_status: 'unknown',
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -877,7 +878,15 @@ test('失败与未知用量保持独立，无样本的趋势不显示零命中�
   await chart.getByRole('tab', { name: '缓存命中率', exact: true }).click()
   await expect(chart).toContainText('暂无可计算数据')
   await page.getByRole('tab', { name: '请求明细', exact: true }).click()
-  await expect(page.getByRole('cell', { name: '失败 502 上游错误' })).toBeVisible()
+  const failure = page.getByRole('button', { name: '请求失败原因' })
+  await expect(failure).toHaveText('失败')
+  await expect(page.getByRole('table')).not.toContainText('Model endpoint unavailable')
+  await failure.getByText('失败').hover()
+  const popover = page.locator('.ui-help-content')
+  await expect(popover).toContainText('HTTP 502 · 上游错误 (upstream_error)')
+  await expect(popover).toContainText('Model endpoint unavailable')
+  await page.keyboard.press('Escape')
+  await expect(popover).toHaveCount(0)
   await expect(page.getByRole('cell', { name: '未知', exact: true })).toHaveCount(6)
   await expect(page.getByRole('cell', { name: '2026-11-13 10:00:00', exact: true })).toBeVisible()
   await expect(page.getByRole('cell', { name: '127.0.0.1', exact: true })).toBeVisible()
@@ -1098,4 +1107,7 @@ test('请求明细在原响应模型下显示实际生图，按型号和结果�
   expect(await cell.evaluate((node) => node.clientWidth)).toBeGreaterThan(260)
   await page.setViewportSize({ width: 2100, height: 820 })
   await page.getByRole('table').screenshot({ path: testInfo.outputPath('image-calls.png') })
+  await page.getByRole('button', { name: '请求失败原因' }).focus()
+  await expect(page.locator('.ui-help-content')).toContainText('HTTP 502')
+  await expect(page.locator('.ui-help-content')).toContainText('该请求未记录详细错误信息')
 })

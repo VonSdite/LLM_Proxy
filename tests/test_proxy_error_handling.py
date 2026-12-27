@@ -1440,6 +1440,7 @@ class ProxyObservationIntegrationTests(unittest.TestCase):
         self.assertEqual(2, opened.call_count)
         self.assertEqual(1, len(self.logs.calls))
         self.assertEqual("success", self.logs.calls[0]["outcome"])
+        self.assertIsNone(self.logs.calls[0]["error_message"])
         self.assertEqual(2, self.logs.calls[0]["total_tokens"])
         self.assertEqual(
             round(self.logs.calls[0]["completion_tokens"] * 1000 / self.logs.calls[0]["duration_ms"], 2),
@@ -1459,6 +1460,8 @@ class ProxyObservationIntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(response.status_code, 400)
         self.assertEqual(1, len(self.logs.calls))
         self.assertEqual("error", self.logs.calls[0]["outcome"])
+        self.assertEqual(response.get_json()["error"]["message"], self.logs.calls[0]["error_message"])
+        self.assertIn("timeout", self.logs.calls[0]["error_message"])
         self.assertEqual("unknown", self.logs.calls[0]["usage_status"])
 
     def test_stream_error_and_disconnect_are_recorded_once(self):
@@ -1487,6 +1490,7 @@ class ProxyObservationIntegrationTests(unittest.TestCase):
                     response.close()
                 self.assertEqual(1, len(self.logs.calls))
                 self.assertEqual("error" if fail else "cancelled", self.logs.calls[0]["outcome"])
+                self.assertEqual("failed" if fail else None, self.logs.calls[0]["error_message"])
 
 
 class ProxyServiceRetryHookContextTests(unittest.TestCase):

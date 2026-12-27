@@ -495,6 +495,7 @@ class ProxyController:
                 "outcome",
                 "http_status",
                 "error_type",
+                "error_message",
                 "is_stream",
                 "duration_ms",
                 "first_token_latency_ms",
@@ -797,7 +798,12 @@ class ProxyController:
                     error_type="upstream_error",
                     error_code="upstream_request_failed",
                 )
-                observation.finish("error", status_code=status_code, error_type=failure_info.error_type)
+                observation.finish(
+                    "error",
+                    status_code=status_code,
+                    error_type=failure_info.error_type,
+                    error_message=failure_info.message,
+                )
                 return self._error_response(
                     failure_info.message,
                     status_code,
@@ -823,7 +829,7 @@ class ProxyController:
             raise
         except ValueError as exc:
             if observation is not None:
-                observation.finish("error", status_code=400, error_type="invalid_request_error")
+                observation.finish("error", status_code=400, error_type="invalid_request_error", error_message=str(exc))
             return self._error_response(
                 str(exc),
                 400,
@@ -839,7 +845,7 @@ class ProxyController:
             )
         except Exception as exc:
             if observation is not None:
-                observation.finish("error", status_code=500, error_type="server_error")
+                observation.finish("error", status_code=500, error_type="server_error", error_message=str(exc))
             self._logger.error("Error in %s: %s", route_name, exc)
             return self._error_response(
                 str(exc),
@@ -1148,7 +1154,12 @@ class ProxyController:
                     status_code,
                     failure_info.message,
                 )
-                observation.finish("error", status_code=status_code, error_type=failure_info.error_type)
+                observation.finish(
+                    "error",
+                    status_code=status_code,
+                    error_type=failure_info.error_type,
+                    error_message=failure_info.message,
+                )
                 return self._error_response(
                     failure_info.message,
                     status_code,
@@ -1175,7 +1186,9 @@ class ProxyController:
             raise
         except StreamEventTooLarge as exc:
             if observation is not None:
-                observation.finish("error", status_code=502, error_type="stream_event_too_large")
+                observation.finish(
+                    "error", status_code=502, error_type="stream_event_too_large", error_message=str(exc)
+                )
             return self._error_response(
                 str(exc),
                 502,
@@ -1191,7 +1204,9 @@ class ProxyController:
             )
         except HookAbortError as exc:
             if observation is not None:
-                observation.finish("error", status_code=exc.status_code, error_type=exc.error_type)
+                observation.finish(
+                    "error", status_code=exc.status_code, error_type=exc.error_type, error_message=exc.message
+                )
             self._logger.warning(
                 "Proxy blocked by hook: route=%s ip=%s status=%s type=%s message=%s",
                 route_name,
@@ -1215,7 +1230,7 @@ class ProxyController:
             )
         except Exception as exc:
             if observation is not None:
-                observation.finish("error", status_code=500, error_type="server_error")
+                observation.finish("error", status_code=500, error_type="server_error", error_message=str(exc))
             self._logger.error("Error in %s: %s", route_name, exc)
             return self._error_response(
                 str(exc),

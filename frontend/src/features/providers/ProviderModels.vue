@@ -6,10 +6,10 @@ import { moveItem, type RowMove } from '@/features/shared/order'
 import { useDraftChanges } from '@/features/shared/useDraftChanges'
 import ModelPickerDialog from '@/features/shared/ModelPickerDialog.vue'
 import TextImportDialog from '@/features/shared/TextImportDialog.vue'
+import ModelTestResultView from './ModelTestResult.vue'
 import { modelTpsHelp, modelTtftHelp } from './modelTestHelp'
 import {
   UiAlert,
-  UiBadge,
   UiButton,
   UiConfirmPopover,
   UiField,
@@ -466,11 +466,7 @@ async function test(ids: string[], bulk = false) {
         />
       </template>
       <template #cell-result="{ row }">
-        <UiBadge v-if="row.testing">测试中</UiBadge>
-        <UiBadge v-else-if="row.result" :variant="row.result.available ? 'success' : 'danger'">
-          {{ row.result.available ? '可用' : '失败' }}
-        </UiBadge>
-        <span v-else class="muted">—</span>
+        <ModelTestResultView compact :loading="row.testing" :result="row.result" />
       </template>
       <template #cell-latency="{ row }">
         <span class="number">
@@ -502,9 +498,6 @@ async function test(ids: string[], bulk = false) {
             @click="remove([row.id])"
           />
         </div>
-        <span v-if="!row.testing && row.result && !row.result.available" class="danger model-error">
-          {{ row.result.error || '上游未返回详细错误，请检查地址、认证与代理后重试。' }}
-        </span>
       </template>
     </UiTable>
     <TextImportDialog
@@ -545,14 +538,6 @@ async function test(ids: string[], bulk = false) {
   justify-content: flex-end;
   min-width: 0;
   max-width: 100%;
-}
-
-.model-error {
-  display: block;
-  margin-top: var(--space-1);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  text-align: center;
 }
 
 .model-actions {

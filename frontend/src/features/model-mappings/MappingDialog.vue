@@ -6,6 +6,7 @@ import { errorMessage } from '@/api/client'
 import { useLifetime } from '@/features/shared/useLifetime'
 import TargetTest from './TargetTest.vue'
 import type { ModelTestResult } from '@/api/providers'
+import ModelTestResultView from '@/features/providers/ModelTestResult.vue'
 import { modelTpsHelp, modelTtftHelp } from '@/features/providers/modelTestHelp'
 import DesensitizationHelp from '@/features/shared/DesensitizationHelp.vue'
 import TextImportDialog from '@/features/shared/TextImportDialog.vue'
@@ -380,14 +381,11 @@ const dirty = useDraftChanges(() => ({
           />
         </template>
         <template #cell-result="{ row: target }">
-          <UiBadge v-if="testing.has(target.key)">测试中</UiBadge>
-          <UiBadge
-            v-else-if="testResults.has(target.key)"
-            :variant="testResults.get(target.key)?.available ? 'success' : 'danger'"
-          >
-            {{ testResults.get(target.key)?.available ? '可用' : '失败' }}
-          </UiBadge>
-          <span v-else class="muted">—</span>
+          <ModelTestResultView
+            compact
+            :loading="testing.has(target.key)"
+            :result="testResults.get(target.key)"
+          />
         </template>
         <template #cell-latency="{ row: target }">
           <span class="number">

@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import type { StatisticsView, UsageRow } from '@/api/statistics'
 import { UiTable, UiBadge, UiButton, UiTooltip, type TableSort } from '@/components/ui'
 import { number } from '@/features/shared/format'
+import FailureBadge from '@/features/shared/FailureBadge.vue'
 import {
   cacheRate,
   imageSummaries,
@@ -10,7 +11,7 @@ import {
   metric,
   percent,
   requestTime,
-  requestError,
+  requestErrorSummary,
   statisticsColumns,
   rowKey,
   tokenKeys,
@@ -82,31 +83,14 @@ const upstreamTotal = computed(() => upstreamSummary(props.rows))
       </span>
     </template>
     <template #cell-outcome="{ row }">
-      <div class="statistics-flow">
-        <UiBadge
-          :variant="
-            row.outcome === 'success' ? 'success' : row.outcome === 'error' ? 'danger' : 'neutral'
-          "
-        >
-          {{
-            row.outcome === 'success'
-              ? '成功'
-              : row.outcome === 'error'
-                ? '失败'
-                : row.outcome === 'cancelled'
-                  ? '已取消'
-                  : '未知'
-          }}
-        </UiBadge>
-        <span
-          v-if="row.outcome === 'error'"
-          class="statistics-flow danger"
-          :title="row.error_type || undefined"
-        >
-          <span v-if="row.http_status">{{ row.http_status }}</span>
-          <span v-if="row.error_type">{{ requestError(row) }}</span>
-        </span>
-      </div>
+      <FailureBadge
+        v-if="row.outcome === 'error'"
+        label="请求失败原因"
+        :summary="requestErrorSummary(row)"
+        :message="row.error_message?.trim() || '该请求未记录详细错误信息。'"
+      />
+      <UiBadge v-else-if="row.outcome === 'success'" variant="success">成功</UiBadge>
+      <UiBadge v-else>{{ row.outcome === 'cancelled' ? '已取消' : '未知' }}</UiBadge>
     </template>
     <template #cell-upstream_success_rate="{ row }">
       <UiTooltip :text="upstreamSummary([row])">
@@ -207,15 +191,9 @@ const upstreamTotal = computed(() => upstreamSummary(props.rows))
   </UiTable>
 </template>
 <style scoped>
-.statistics-flow,
 .statistics-key {
   display: grid;
   gap: var(--space-1);
-}
-
-.statistics-flow {
-  justify-items: start;
-  overflow-wrap: anywhere;
 }
 
 .statistics-model-name {

@@ -59,16 +59,17 @@ test('映射多选测试逐行执行，仅锁定当前目标', async ({ page }) 
   await expect(dialog.getByText('52 tok/s', { exact: true })).toHaveCount(2)
   await expect(dialog.getByText('可用', { exact: true })).toHaveCount(2)
   await page.route('**/api/providers/test-models', async (route) => {
+    const model = route.request().postDataJSON().models[0] as string
     await route.fulfill({
       json: {
         results: [
           {
-            requested_model: 'model',
+            requested_model: model,
             available: false,
             first_token_latency_ms: null,
             tps: null,
             response_model: null,
-            error: 'Upstream authentication failed',
+            error: model === 'claude-sonnet-4-6' ? 'Upstream authentication failed' : null,
           },
         ],
       },
@@ -76,7 +77,13 @@ test('映射多选测试逐行执行，仅锁定当前目标', async ({ page }) 
   })
   await batch.click()
   await expect(dialog.getByText('失败', { exact: true })).toHaveCount(2)
-  await expect(dialog.getByText('Upstream authentication failed', { exact: true })).toHaveCount(2)
+  await expect(dialog).not.toContainText('Upstream authentication failed')
+  const failures = dialog.getByRole('button', { name: '模型测试失败原因' })
+  await failures.first().focus()
+  await expect(page.locator('.ui-help-content')).toContainText('Upstream authentication failed')
+  await page.keyboard.press('Escape')
+  await failures.last().focus()
+  await expect(page.locator('.ui-help-content')).toContainText('上游未返回详细错误')
   await expect(dialog.getByText('28 ms', { exact: true })).toHaveCount(0)
   await expect(dialog.getByText('52 tok/s', { exact: true })).toHaveCount(0)
 })

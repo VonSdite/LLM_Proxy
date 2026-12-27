@@ -1271,15 +1271,20 @@ flowchart LR
     Raw --> Translate[协议转换与 Hook]
     Raw --> Results[成功 / 失败 / 异常 / 中止]
     Results --> Request
-    Translate --> Client[最终客户端结果与性能]
+    Translate --> Client[最终客户端结果、错误摘要与性能]
     Client --> Request
-    Request --> Log[(request_logs 含 upstream_attempts)]
+    Request --> Log[(request_logs 含 error_message 和 upstream_attempts)]
+    Log --> Detail[请求明细失败原因浮窗]
     Request --> Usage[(同事务累计一次用量)]
     Log --> Expand[json_each 按实际调用分组含响应模型维度]
     Expand --> Rate[上游成功率与分类计数]
 ```
 
-`request_logs` 的可空字段包含 `outcome`、`http_status`、`error_type`、`is_stream`、`duration_ms`、`first_token_latency_ms`、`tps`、`tps_unavailable_reason` 和 JSON 文本 `upstream_attempts`。最终客户端结果区分成功、失败、取消与未知；上游调用明细独立保存目标模型、响应模型、结果与 HTTP 状态。明细为空值代表未采集，空数组代表已采集但没有可记录调用。首字延迟使用单调时钟，从收到请求到首个正文、思考或工具参数片段；TPS 与模型测试共用 `utils.request_metrics.output_tps`，使用上游输出量除以完整请求秒数；隐藏思考、单数据块及非流式均可计算。观察器在结束时确定 TPS 缺失原因，与请求日志同事务持久化；管理页面通过悬浮提示展示原因，JSON 和 Excel 导出保留该信息。查询、排序、概览及导出通过 `statistics_queries` 的统一 SQL 表达式计算 TPS 与缺失原因，历史记录使用已存耗时或起止时间差，原始记录保持原样。概览仅平均已知成功请求的有效 TPS。其他未采集的历史观测字段保持空值。具体口径见 [统计与请求观测](statistics-design.md)。
+`request_logs` 的可空字段包含 `outcome`、`http_status`、`error_type`、`error_message`、`is_stream`、`duration_ms`、`first_token_latency_ms`、`tps`、`tps_unavailable_reason` 和 JSON 文本 `upstream_attempts`。最终客户端结果区分成功、失败、取消与未知。上游调用明细独立保存目标模型、响应模型、结果与 HTTP 状态。明细为空值代表未采集，空数组代表已采集但没有可记录调用。
+
+`RequestObservation` 从控制器传入的失败信息、普通错误响应或流式错误事件提取最终失败原因。`LogRepository` 在实时写入与导入时遮盖常见凭据，`error_message` 最多保存 1000 个字符。请求明细接口和统计迁移 JSON 返回该字段。管理端使用 `UiHelpPopover` 展示请求失败摘要和模型测试接口返回的错误。
+
+首字延迟使用单调时钟，从收到请求到首个正文、思考或工具参数片段；TPS 与模型测试共用 `utils.request_metrics.output_tps`，使用上游输出量除以完整请求秒数；隐藏思考、单数据块及非流式均可计算。观察器在结束时确定 TPS 缺失原因，与请求日志同事务持久化；管理页面通过悬浮提示展示原因，JSON 和 Excel 导出保留该信息。查询、排序、概览及导出通过 `statistics_queries` 的统一 SQL 表达式计算 TPS 与缺失原因，历史记录使用已存耗时或起止时间差，原始记录保持原样。概览仅平均已知成功请求的有效 TPS。其他未采集的历史观测字段保持空值。具体口径见 [统计与请求观测](statistics-design.md)。
 
 Excel 导出包含结果与性能列，以及 Token 状态和缓存写入 Token：`known` 展示为“完整”，`partial` 展示为“部分”，`unknown` 展示为“未知”。统计 JSON 迁移包使用版本 6，保留结果、上游调用明细、性能、原始 `usage_status`、映射目标模型、缓存 Token 和 `cache_usage_status`；旧版本缺失的观测字段保持未知，版本 2 的缓存状态按 `unknown` 导入。
 

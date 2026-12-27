@@ -78,19 +78,27 @@ export const successHelp = [
   '请求数与 Token 全为 0 的分组不单独展示；其上游调用仍计入合计，悬停合计成功率可查看完整计数。',
   '未知表示未采集调用明细的请求数，不从最终结果推断重试次数；模型测试记录未采集此明细时同样不参与计算。',
 ]
-export function requestError(row: UsageRow) {
+export function requestErrorSummary(row: UsageRow) {
   const names: Record<string, string> = {
     upstream_error: '上游错误',
     stream_error: '响应中断',
     response_error: '响应错误',
     timeout: '请求超时',
+    proxy_first_response_timeout: '等待上游首次响应超时',
+    proxy_total_timeout: '请求总耗时超限',
+    stream_event_too_large: '流式事件大小超限',
+    server_error: '代理内部错误',
   }
-  return names[row.error_type || ''] || row.error_type || ''
+  const type = row.error_type?.trim()
+  const name = type && Object.hasOwn(names, type) ? names[type] : undefined
+  return [row.http_status && `HTTP ${row.http_status}`, name ? `${name} (${type})` : type]
+    .filter(Boolean)
+    .join(' · ')
 }
 export const outcomeHelp = [
   '本列表示客户端请求的最终结果；上游成功率按每次实际上游调用单独计算，代理内部错误不计上游失败。',
   '成功：本次请求正常结束，未检测到错误。',
-  '失败：上游返回错误，或连接、响应传输发生异常；下方显示已记录的错误信息。',
+  '失败：上游返回错误，或连接、响应传输发生异常。悬停或聚焦失败标签可查看已记录的错误信息。',
   '已取消：响应完成前连接被关闭，例如客户端停止生成或断开连接。',
   '未知：这条日志没有记录请求结果；有 Token 用量，也不代表当时保存了成功状态。',
   '发生重试时显示最终结果，不把每次尝试分别算作一条请求。',

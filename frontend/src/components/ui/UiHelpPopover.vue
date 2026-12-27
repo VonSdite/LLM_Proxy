@@ -36,6 +36,7 @@ onBeforeUnmount(() => clearTimeout(timer))
       <button
         type="button"
         class="ui-help"
+        :class="{ 'ui-help--prefixed': $slots.prefix }"
         :aria-label="label"
         :aria-describedby="open ? id : undefined"
         :aria-expanded="open"
@@ -45,6 +46,7 @@ onBeforeUnmount(() => clearTimeout(timer))
         @blur="hide"
         @click="toggle"
       >
+        <slot name="prefix" />
         <UiIcon name="help" :size="14" />
       </button>
     </PopoverAnchor>
@@ -82,11 +84,16 @@ onBeforeUnmount(() => clearTimeout(timer))
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: var(--space-1);
   padding: 2px;
   border: 0;
   border-radius: var(--radius-pill);
   background: transparent;
   color: var(--muted);
+}
+
+.ui-help--prefixed {
+  padding: 0;
 }
 
 .ui-help:hover {
