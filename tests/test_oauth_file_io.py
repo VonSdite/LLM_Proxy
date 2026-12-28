@@ -57,6 +57,41 @@ class OAuthFileIOTests(unittest.TestCase):
                 finally:
                     timer.kill()
 
+    def test_concurrent_claude_requests_share_one_expired_token_refresh(self):
+        service = ClaudeOAuthService(self.context)
+        path = service._auth_dir / "example.json"
+        service._write_json_file(
+            path, {"access_token": "old", "refresh_token": "rotate", "expired": "2000-01-01T00:00:00Z"}
+        )
+
+        def refresh(*args, **kwargs):
+            gevent.sleep(0.03)
+            return SimpleNamespace(status_code=200, json=lambda: {"access_token": "new", "expires_in": 3600})
+
+        with patch.object(service, "_request_with_proxy_warning_retry", side_effect=refresh) as network:
+            jobs = [gevent.spawn(service._build_auth_candidate, path) for _ in range(10)]
+            gevent.joinall(jobs, timeout=3, raise_error=True)
+            self.assertTrue(all(job.ready() and job.value and job.value.access_token == "new" for job in jobs))
+            self.assertEqual(1, network.call_count)
+
+    def test_close_stops_periodic_and_delayed_quota_refreshes(self):
+        service = CodexOAuthService(self.context, log_repository=SimpleNamespace())
+        service._active_auth_file_name = "example.json"
+        with (
+            patch.object(service, "_seconds_until_next_quota_snapshot_refresh", return_value=60),
+            patch("src.services.codex_oauth_service.CODEX_USAGE_ACTIVE_REFRESH_DELAY_SECONDS", 0.05),
+            patch.object(service, "refresh_auth_file_quota_snapshot") as refresh,
+        ):
+            service.start_quota_auto_refresh_worker()
+            worker = service._quota_auto_refresh_worker
+            service._schedule_active_auth_file_usage_refresh("example.json")
+            gevent.sleep(0)
+            service.close()
+            service.close()
+            gevent.sleep(0.08)
+            self.assertTrue(worker.dead)
+            refresh.assert_not_called()
+
     def test_oauth_control_request_has_a_total_deadline(self):
         for service_type, module in ((CodexOAuthService, "codex"), (ClaudeOAuthService, "claude")):
             with self.subTest(service=module):

@@ -21,6 +21,7 @@ from src.config.config_manager import ConfigManager
 from src.config.provider_config import AuthGroupSchema
 from src.external import LLMProvider
 from src.repositories import AuthGroupRepository, LogRepository
+from src.services.anthropic_billing import resign_anthropic_messages_body_cch
 from src.services.provider_service import ProviderService
 from src.services.proxy_service import ProxyService
 from src.services.settings_service import SettingsService
@@ -123,6 +124,36 @@ class DatabaseConcurrencyTests(unittest.TestCase):
         self.assertTrue(job.ready())
         self.assertEqual([True], finished)
 
+    def test_second_cancellation_cannot_release_an_active_writer(self) -> None:
+        gate = get_original("_thread", "allocate_lock")()
+        gate.acquire()
+        started = get_original("queue", "SimpleQueue")()
+        order = []
+
+        def write():
+            started.put(True)
+            with gate:
+                order.append("committed")
+
+        job = gevent.spawn(self.factory.run, write, write=True)
+        waiter = None
+        try:
+            with gevent.Timeout(2):
+                while started.empty():
+                    gevent.sleep(0.001)
+            job.kill(block=False)
+            gevent.sleep(0.01)
+            job.kill(block=False)
+            waiter = gevent.spawn(self.factory.run, order.append, "next", write=True)
+            gevent.sleep(0.02)
+            self.assertFalse(job.ready() or waiter.ready())
+        finally:
+            gate.release()
+            job.join(timeout=2)
+            if waiter is not None:
+                waiter.get(timeout=2)
+        self.assertEqual(["committed", "next"], order)
+
 
 class AsyncLoggingTests(unittest.TestCase):
     def test_handler_supports_context_and_explicit_lock_protocols(self) -> None:
@@ -213,6 +244,34 @@ class AsyncLoggingTests(unittest.TestCase):
 
 
 class AuthGroupConcurrencyTests(unittest.TestCase):
+    def test_plain_provider_never_queues_behind_auth_group_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = AuthGroupRepository(create_connection_factory(root / "requests.db"))
+            context = SimpleNamespace(
+                logger=logging.Logger("test"),
+                root_path=root,
+                config_manager=SimpleNamespace(is_llm_request_debug_enabled=lambda: False),
+            )
+            manager = AuthGroupManager(context, repository)
+            service = ProxyService(context, manager)
+            provider = LLMProvider(name="mock", api="https://example.com", model_list=["model"])
+            entered = Event()
+
+            def wait_for_cancel(*args, **kwargs):
+                entered.set()
+                gevent.sleep(5)
+
+            with patch.object(service, "_open_upstream_response", side_effect=wait_for_cancel):
+                with manager._state_lock:
+                    job = gevent.spawn(service.proxy_request, provider, {"model": "mock/model", "messages": []}, {})
+                    try:
+                        self.assertTrue(entered.wait(timeout=1))
+                        job.kill(timeout=1)
+                        self.assertTrue(job.ready())
+                    finally:
+                        job.kill(block=False)
+
     def test_cancelled_upstream_attempt_releases_auth_concurrency(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -291,6 +350,35 @@ class AuthGroupConcurrencyTests(unittest.TestCase):
 
 
 class ConfigFileConcurrencyTests(unittest.TestCase):
+    def test_failed_config_fsync_leaves_no_temp_file_and_preserves_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "config.yaml"
+            path.write_text("providers: []\n", encoding="utf-8", newline="\n")
+            config = ConfigManager(path, root)
+            with patch("src.config.config_manager.os.fsync", side_effect=OSError("Synthetic fsync failure")):
+                with self.assertRaises(OSError):
+                    config.write_raw_config({"providers": [], "chat": {"whitelist_enabled": True}})
+            self.assertFalse(config.is_chat_whitelist_enabled())
+            self.assertEqual([path], list(root.iterdir()))
+            self.assertEqual(b"providers: []\n", path.read_bytes())
+
+    def test_large_claude_body_processing_does_not_occupy_the_hub(self):
+        body = {"system": [{"text": "x-anthropic-billing-header: cch=00000;"}], "messages": []}
+        get_ident = get_original("_thread", "get_ident")
+        caller = get_ident()
+        workers = []
+
+        def serialize(payload):
+            workers.append(get_ident())
+            return json.dumps(payload).encode()
+
+        with patch("src.services.anthropic_billing._json_body_bytes_for_requests", side_effect=serialize):
+            self.assertTrue(resign_anthropic_messages_body_cch(body))
+            self.assertFalse(resign_anthropic_messages_body_cch({"messages": []}))
+        self.assertEqual(1, len(workers))
+        self.assertNotIn(caller, workers)
+
     def test_concurrent_control_plane_updates_preserve_each_config_change(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

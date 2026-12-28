@@ -162,6 +162,33 @@ class AuthGroupManagerTests(unittest.TestCase):
         self.assertEqual("key-a", first.entry_id)
         self.assertEqual("key-b", second.entry_id)
 
+    def test_both_usage_periods_roll_back_if_the_daily_update_fails(self) -> None:
+        when = datetime(2026, 4, 18, 12, 0, 0)
+        with self.repository._get_connection() as conn:
+            conn.execute(
+                """CREATE TRIGGER reject_daily BEFORE INSERT ON auth_entry_usage_buckets
+                WHEN NEW.bucket_type = 'day' BEGIN SELECT RAISE(ABORT, 'test failure'); END"""
+            )
+        with self.assertRaisesRegex(Exception, "test failure"):
+            self.repository.increment_request_usage("pool-a", "key-a", when)
+        with self.assertRaisesRegex(Exception, "test failure"):
+            self.repository.increment_token_usage(
+                "pool-a", "key-a", when, prompt_tokens=1, completion_tokens=2, total_tokens=3
+            )
+        usage = self.repository.get_current_usage("pool-a", "key-a", when)
+        self.assertEqual(0, usage["minute_request_count"])
+        self.assertEqual(0, usage["minute_total_tokens"])
+
+    def test_group_summaries_share_a_snapshot_without_mixing_entries(self) -> None:
+        other = AuthGroupSchema.from_mapping({**self.group.to_mapping(), "name": "pool-b"})
+        self.manager.load_auth_groups((self.group, other))
+        self.manager.set_entry_disabled("pool-a", "key-a", disabled=True)
+        self.manager.set_entry_disabled("pool-a", "key-b", disabled=True)
+        with patch.object(self.repository, "_get_connection", wraps=self.repository._get_connection) as connections:
+            summaries = self.manager.list_auth_group_summaries()
+        self.assertEqual([0, 2], [item["summary"]["available_count"] for item in summaries])
+        self.assertEqual(1, connections.call_count)
+
     def test_sticky_failover_keeps_current_entry_until_unavailable(self) -> None:
         self.manager.load_auth_groups(
             (

@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
+from weakref import WeakValueDictionary
 
 import requests
 from gevent import Timeout
@@ -22,6 +23,7 @@ from gevent.lock import RLock
 
 from ..application.app_context import AppContext
 from ..utils.blocking_io import blocking_io, run_blocking
+from ..utils.concurrency import CooperativeLock
 from ..utils.net import (
     apply_requests_proxy_settings,
     build_requests_proxy_settings,
@@ -86,6 +88,7 @@ class ClaudeOAuthService:
         self._models_file = self._auth_dir / "models.json"
         self._state_file = self._auth_dir / ".state" / "auth_files.json"
         self._file_lock = RLock()
+        self._token_refresh_locks: WeakValueDictionary[str, CooperativeLock] = WeakValueDictionary()
         self._sessions: dict[str, _ClaudeOAuthSession] = {}
 
     def start_login(self) -> dict[str, Any]:
@@ -524,6 +527,11 @@ class ClaudeOAuthService:
         return next_payload
 
     def _build_auth_candidate(self, path: Path) -> ClaudeAuthCandidate | None:
+        # 凭据可能在刷新时轮换。等待者拿到锁后读取最新文件，不复用已失效的刷新令牌。
+        with self._token_refresh_locks.setdefault(path.name, CooperativeLock()):
+            return self._read_or_refresh_candidate(path)
+
+    def _read_or_refresh_candidate(self, path: Path) -> ClaudeAuthCandidate | None:
         try:
             payload = self._read_auth_file(path)
         except Exception as exc:

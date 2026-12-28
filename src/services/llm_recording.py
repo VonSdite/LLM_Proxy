@@ -18,6 +18,7 @@ from typing import Any
 from gevent.monkey import get_original
 from gevent.threadpool import ThreadPool
 
+from ..utils.blocking_io import blocking_io
 from .llm_record_builder import build_record
 
 MAX_INPUT_BYTES = 8 * 1024 * 1024
@@ -87,20 +88,12 @@ class _BoundedCopy:
             self.remaining -= size
 
     def _copy_string(self, value: str) -> Any:
-        encoded = value.encode("utf-8")
-        if len(encoded) <= self.remaining:
+        # 每个字符至少占一个字节，大段图片数据只需编码预算内的前缀。
+        encoded = value[: self.remaining].encode("utf-8")
+        if len(value) <= self.remaining and len(encoded) <= self.remaining:
             self.remaining -= len(encoded)
             return value
-        budget = max(self.remaining, 0)
-        prefix = encoded[:budget]
-        while prefix:
-            try:
-                text = prefix.decode("utf-8")
-                break
-            except UnicodeDecodeError:
-                prefix = prefix[:-1]
-        else:
-            text = ""
+        text = encoded[: self.remaining].decode("utf-8", errors="ignore")
         self.remaining = 0
         self.truncated = True
         return {_TRUNCATED_MARKER: True, "content_prefix": text}
@@ -362,18 +355,9 @@ class LLMRecordingService:
             if not directory.is_absolute():
                 self._drop("relative_directory")
                 return None
-            directory = directory.resolve()
         else:
-            directory = (self._root_path / "data/llm-records").resolve()
-        snapshot = _BoundedCopy(MAX_INPUT_BYTES)
-        try:
-            request_snapshot = snapshot.copy(request_data)
-        except (RecursionError, TypeError, ValueError):
-            request_snapshot = {_TRUNCATED_MARKER: True}
-            snapshot.truncated = True
-        if not isinstance(request_snapshot, dict):
-            request_snapshot = {"snapshot": request_snapshot}
-            snapshot.truncated = True
+            directory = self._root_path / "data/llm-records"
+        directory, request_snapshot, snapshot = self._prepare_snapshot(directory, request_data)
         dropped = None
         with self._lock:
             if self._closed:
@@ -394,6 +378,22 @@ class LLMRecordingService:
             input_size=snapshot.used,
             input_truncated=snapshot.truncated,
         )
+
+    @staticmethod
+    @blocking_io
+    def _prepare_snapshot(directory: Path, request_data: dict) -> tuple[Path, dict, _BoundedCopy]:
+        """路径规范化和有界拷贝一起执行，等待期间不占用采集队列锁。"""
+        directory = directory.resolve()
+        snapshot = _BoundedCopy(MAX_INPUT_BYTES)
+        try:
+            request_snapshot = snapshot.copy(request_data)
+        except (RecursionError, TypeError, ValueError):
+            request_snapshot = {_TRUNCATED_MARKER: True}
+            snapshot.truncated = True
+        if not isinstance(request_snapshot, dict):
+            request_snapshot = {"snapshot": request_snapshot}
+            snapshot.truncated = True
+        return directory, request_snapshot, snapshot
 
     def _submit(self, job: _CaptureJob) -> None:
         item = (job, job.size)

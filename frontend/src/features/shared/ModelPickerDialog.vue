@@ -5,10 +5,12 @@ import { UiButton, UiCheckbox, UiDialog, UiEmptyState, UiInput } from '@/compone
 const props = defineProps<{ title: string; models: string[]; initial?: string[] }>()
 const emit = defineEmits<{ close: []; apply: [models: string[]] }>()
 const keyword = ref('')
-const selected = ref(new Set(props.models.filter((model) => props.initial?.includes(model))))
-const visible = computed(() =>
-  props.models.filter((model) => model.toLowerCase().includes(keyword.value.toLowerCase())),
-)
+const initial = new Set(props.initial)
+const selected = ref(new Set(props.models.filter((model) => initial.has(model))))
+const visible = computed(() => {
+  const query = keyword.value.toLowerCase()
+  return query ? props.models.filter((model) => model.toLowerCase().includes(query)) : props.models
+})
 const allVisible = computed(
   () => visible.value.length > 0 && visible.value.every((model) => selected.value.has(model)),
 )

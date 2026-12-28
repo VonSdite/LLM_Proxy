@@ -19,6 +19,7 @@ const props = withDefaults(
   defineProps<{
     modelValue?: string
     options: SelectOption[]
+    isOptionDisabled?: (value: string, currentValue: string) => boolean
     placeholder?: string
     showPlaceholderWhenEmpty?: boolean
     disabled?: boolean
@@ -42,6 +43,7 @@ const value = computed(() =>
 )
 const filtered = computed(() => {
   const query = search.value.toLowerCase()
+  if (!query) return props.options
   return props.options.filter((option) =>
     `${option.label} ${option.value} ${option.description || ''}`.toLowerCase().includes(query),
   )
@@ -127,7 +129,7 @@ function display(value: unknown) {
             v-for="option in filtered"
             :key="option.value"
             :value="option.value === '' ? empty : option.value"
-            :disabled="option.disabled"
+            :disabled="option.disabled || isOptionDisabled?.(option.value, modelValue)"
             class="ui-combobox-item"
           >
             <div class="ui-combobox-text">

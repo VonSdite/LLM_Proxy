@@ -5,8 +5,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
+import gevent
 from flask import Flask, Response
+from gevent.event import Event
 from src.application.app_context import AppContext
 from src.external import LLMProvider
 from src.presentation.proxy_controller import ProxyController
@@ -118,6 +121,57 @@ class RegisteredUserPermissionTests(unittest.TestCase):
             with self.subTest(allowed_route=route):
                 response = self.post(route, model)
                 self.assertEqual(200, response.status_code, response.get_json())
+
+    def test_slow_cache_miss_does_not_block_other_addresses_or_duplicate_same_ip_lookups(self):
+        entered = Event()
+        release = Event()
+        self.register_user(["demo/m1"])
+        self.assertIsNotNone(self.users.get_user_by_ip("127.0.0.1"))
+        original = self.users._repository.get_by_ip
+
+        def delayed(ip):
+            if ip == "192.0.2.1":
+                entered.set()
+                release.wait(timeout=3)
+            return original(ip)
+
+        with patch.object(self.users._repository, "get_by_ip", side_effect=delayed) as lookup:
+            first = gevent.spawn(self.users.get_user_by_ip, "192.0.2.1")
+            self.assertTrue(entered.wait(timeout=1))
+            same = gevent.spawn(self.users.get_user_by_ip, "192.0.2.1")
+            cached = gevent.spawn(self.users.get_user_by_ip, "127.0.0.1")
+            other = gevent.spawn(self.users.get_user_by_ip, "192.0.2.2")
+            try:
+                gevent.joinall([cached, other], timeout=1)
+                self.assertTrue(cached.ready() and other.ready())
+                self.assertEqual("registered", cached.value["username"])
+                self.assertFalse(same.ready())
+            finally:
+                release.set()
+                gevent.joinall([first, same, cached, other], timeout=2, raise_error=True)
+            self.assertEqual(2, lookup.call_count)
+
+    def test_ip_cache_evicts_least_recently_used_address_including_misses(self):
+        with patch.object(self.users, "IP_CACHE_SIZE", 2):
+            for suffix in [1, 2, 1, 3]:
+                self.assertIsNone(self.users.get_user_by_ip(f"192.0.2.{suffix}"))
+            self.assertEqual(["192.0.2.1", "192.0.2.3"], list(self.users._user_by_ip_cache))
+
+    def test_model_request_checks_permissions_without_listing_the_catalog(self):
+        self.register_user(["demo/m1"])
+        key = self.keys.create_api_key(name="test", model_permissions=["demo/m1"])
+        self.api_key_enabled = True
+        headers = {"Authorization": f"Bearer {key['api_key']}"}
+        with (
+            patch.object(self.users._model_catalog_service, "list_permission_model_names") as permissions,
+            patch.object(self.codex, "list_model_names") as list_models,
+        ):
+            self.assertEqual(200, self.post("/v1/chat/completions", "demo/m1", headers=headers).status_code)
+            self.assertEqual(403, self.post("/v1/chat/completions", "demo/m2", headers=headers).status_code)
+            permissions.assert_not_called()
+            list_models.assert_not_called()
+            self.assertEqual({"demo/m1"}, self.models(headers=headers))
+            list_models.assert_called_once_with()
 
     def test_unregistered_user_is_unrestricted_only_when_whitelist_is_off(self):
         self.assertEqual(set(self.MODEL_IDS), self.models())

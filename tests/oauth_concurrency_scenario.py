@@ -1,14 +1,16 @@
 """使用真实业务锁验证 OAuth 配额刷新与请求准备的交错时序。"""
 
 # ruff: noqa: E402
+import sys
+
 from gevent import monkey
 
-monkey.patch_all()
+if sys.argv[1] != "unpatched_preparation":
+    monkey.patch_all()
 
 import faulthandler
 import json
 import logging
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -157,6 +159,7 @@ if __name__ == "__main__":
             "quota_lock_order": quota_lock_order,
             "independent_accounts": independent_accounts,
             "single_preparation": single_preparation,
+            "unpatched_preparation": single_preparation,
         }
         scenarios[sys.argv[1]](Path(sys.argv[2]))
         print(json.dumps({"case": sys.argv[1], "completed": True}))

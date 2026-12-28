@@ -5,11 +5,20 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from ..utils.database import ConnectionFactory, database_operation
 from ..utils.local_time import format_local_date, format_local_datetime, now_local_datetime_text
+
+
+@dataclass
+class AuthGroupSnapshot:
+    """同一读事务内取得的凭据状态和当前周期用量，按条目 ID 索引。"""
+
+    states: dict[str, dict[str, Any]] = field(default_factory=dict)
+    usage: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 class AuthGroupRepository:
@@ -118,34 +127,46 @@ class AuthGroupRepository:
         }
 
     @database_operation()
-    def list_group_runtime_states(self, auth_group_name: str) -> dict[str, dict[str, Any]]:
+    def group_snapshots(self, names: Iterable[str], when: datetime | None = None) -> dict[str, AuthGroupSnapshot]:
+        """批量读取各组的运行状态。未指定时间时跳过周期用量查询。"""
+        groups = {name: AuthGroupSnapshot() for name in names}
+        if not groups:
+            return {}
+        params = tuple(groups)
+        placeholders = ",".join("?" for _ in params)
         with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
+            conn.execute("BEGIN")
+            for row in conn.execute(
+                f"""
                 SELECT auth_group_name, entry_id, disabled, disabled_reason, cooldown_until,
                        last_status_code, last_error_type, last_error_message, updated_at
                 FROM auth_entry_runtime_state
-                WHERE auth_group_name = ?
+                WHERE auth_group_name IN ({placeholders})
                 """,
-                (auth_group_name,),
-            )
-            rows = cursor.fetchall()
+                params,
+            ):
+                groups[row["auth_group_name"]].states[row["entry_id"]] = {**row, "disabled": bool(row["disabled"])}
+            if when is not None:
+                # 分别按组、周期和周期起点查索引，不扫描历史用量桶。
+                for period, start in (
+                    ("minute", self._minute_bucket_start(when)),
+                    ("day", self._day_bucket_start(when)),
+                ):
+                    for row in conn.execute(
+                        f"""
+                        SELECT auth_group_name, entry_id, request_count, prompt_tokens, completion_tokens, total_tokens
+                        FROM auth_entry_usage_buckets
+                        WHERE auth_group_name IN ({placeholders}) AND bucket_type = ? AND bucket_start = ?
+                        """,
+                        (*params, period, start),
+                    ):
+                        usage = groups[row["auth_group_name"]].usage.setdefault(row["entry_id"], {})
+                        for key in ("request_count", "prompt_tokens", "completion_tokens", "total_tokens"):
+                            usage[f"{period}_{key}"] = int(row[key] or 0)
+        return groups
 
-        result: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            result[row["entry_id"]] = {
-                "auth_group_name": row["auth_group_name"],
-                "entry_id": row["entry_id"],
-                "disabled": bool(row["disabled"]),
-                "disabled_reason": row["disabled_reason"],
-                "cooldown_until": row["cooldown_until"],
-                "last_status_code": row["last_status_code"],
-                "last_error_type": row["last_error_type"],
-                "last_error_message": row["last_error_message"],
-                "updated_at": row["updated_at"],
-            }
-        return result
+    def list_group_runtime_states(self, auth_group_name: str) -> dict[str, dict[str, Any]]:
+        return self.group_snapshots([auth_group_name])[auth_group_name].states
 
     @database_operation()
     def export_runtime_states(self, auth_group_names: Iterable[str]) -> list[dict[str, Any]]:
@@ -466,21 +487,22 @@ class AuthGroupRepository:
         return format_local_date(value)
 
     @database_operation(write=True)
-    def _increment_usage_bucket(
+    def _increment_usage_buckets(
         self,
         auth_group_name: str,
         entry_id: str,
+        when: datetime,
         *,
-        bucket_type: str,
-        bucket_start: str,
         request_count: int = 0,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         total_tokens: int = 0,
     ) -> None:
+        """分钟和每日用量同一事务提交，任一桶写入失败时同时回滚。"""
+        buckets = (("minute", self._minute_bucket_start(when)), ("day", self._day_bucket_start(when)))
+        now = now_local_datetime_text()
         with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
+            conn.executemany(
                 """
                 INSERT INTO auth_entry_usage_buckets (
                     auth_group_name, entry_id, bucket_type, bucket_start,
@@ -495,39 +517,25 @@ class AuthGroupRepository:
                     total_tokens = total_tokens + excluded.total_tokens,
                     updated_at = excluded.updated_at
                 """,
-                (
-                    auth_group_name,
-                    entry_id,
-                    bucket_type,
-                    bucket_start,
-                    int(request_count or 0),
-                    int(prompt_tokens or 0),
-                    int(completion_tokens or 0),
-                    int(total_tokens or 0),
-                    now_local_datetime_text(),
-                ),
+                [
+                    (
+                        auth_group_name,
+                        entry_id,
+                        bucket_type,
+                        bucket_start,
+                        int(request_count or 0),
+                        int(prompt_tokens or 0),
+                        int(completion_tokens or 0),
+                        int(total_tokens or 0),
+                        now,
+                    )
+                    for bucket_type, bucket_start in buckets
+                ],
             )
 
-    @database_operation(write=True)
     def increment_request_usage(self, auth_group_name: str, entry_id: str, when: datetime) -> None:
-        minute_bucket = self._minute_bucket_start(when)
-        day_bucket = self._day_bucket_start(when)
-        self._increment_usage_bucket(
-            auth_group_name,
-            entry_id,
-            bucket_type="minute",
-            bucket_start=minute_bucket,
-            request_count=1,
-        )
-        self._increment_usage_bucket(
-            auth_group_name,
-            entry_id,
-            bucket_type="day",
-            bucket_start=day_bucket,
-            request_count=1,
-        )
+        self._increment_usage_buckets(auth_group_name, entry_id, when, request_count=1)
 
-    @database_operation(write=True)
     def increment_token_usage(
         self,
         auth_group_name: str,
@@ -538,18 +546,14 @@ class AuthGroupRepository:
         completion_tokens: int,
         total_tokens: int,
     ) -> None:
-        minute_bucket = self._minute_bucket_start(when)
-        day_bucket = self._day_bucket_start(when)
-        for bucket_type, bucket_start in (("minute", minute_bucket), ("day", day_bucket)):
-            self._increment_usage_bucket(
-                auth_group_name,
-                entry_id,
-                bucket_type=bucket_type,
-                bucket_start=bucket_start,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_tokens,
-            )
+        self._increment_usage_buckets(
+            auth_group_name,
+            entry_id,
+            when,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+        )
 
     @database_operation()
     def get_current_usage(self, auth_group_name: str, entry_id: str, when: datetime) -> dict[str, int]:

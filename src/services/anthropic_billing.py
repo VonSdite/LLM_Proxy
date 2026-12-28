@@ -8,6 +8,8 @@ import json
 import re
 from typing import Any
 
+from ..utils.blocking_io import blocking_io
+
 CLAUDE_CCH_SEED = 0x6E52736AC806831E
 CLAUDE_BILLING_HEADER_PREFIX = "x-anthropic-billing-header:"
 CLAUDE_BILLING_CCH_PATTERN = re.compile(r"\bcch=([0-9a-f]{5});")
@@ -32,11 +34,17 @@ def resign_anthropic_messages_body_cch(body: dict[str, Any]) -> bool:
         return False
 
     unsigned_billing_header = CLAUDE_BILLING_CCH_PATTERN.sub("cch=00000;", billing_header, count=1)
-    system[0]["text"] = unsigned_billing_header
-    unsigned_body = _json_body_bytes_for_requests(body)
-    cch = f"{_xxhash64(unsigned_body, CLAUDE_CCH_SEED) & 0xFFFFF:05x}"
+    # 只复制要替换的外层结构，等待序列化和计算期间保留原始请求头。
+    unsigned = {**body, "system": [{**system[0], "text": unsigned_billing_header}, *system[1:]]}
+    cch = _body_cch(unsigned)
     system[0]["text"] = CLAUDE_BILLING_CCH_PATTERN.sub(f"cch={cch};", unsigned_billing_header, count=1)
     return True
+
+
+@blocking_io
+def _body_cch(body: dict[str, Any]) -> str:
+    """在原生线程处理完整请求体，普通无计费字段的请求跳过此步骤。"""
+    return f"{_xxhash64(_json_body_bytes_for_requests(body), CLAUDE_CCH_SEED) & 0xFFFFF:05x}"
 
 
 def _json_body_bytes_for_requests(body: dict[str, Any]) -> bytes:
@@ -65,10 +73,7 @@ def _xxhash64(data: bytes, seed: int = 0) -> int:
             v4 = _xxhash64_round(v4, int.from_bytes(data[index : index + 8], "little"))
             index += 8
         value = (
-            _xxhash64_rotl(v1, 1)
-            + _xxhash64_rotl(v2, 7)
-            + _xxhash64_rotl(v3, 12)
-            + _xxhash64_rotl(v4, 18)
+            _xxhash64_rotl(v1, 1) + _xxhash64_rotl(v2, 7) + _xxhash64_rotl(v3, 12) + _xxhash64_rotl(v4, 18)
         ) & _XXH64_MASK
         value = _xxhash64_merge_round(value, v1)
         value = _xxhash64_merge_round(value, v2)

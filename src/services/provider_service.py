@@ -19,6 +19,7 @@ from ..config.provider_config import (
     validate_auth_group_provider_definitions,
 )
 from ..repositories.auth_group_repository import AuthGroupRepository
+from ..utils.blocking_io import blocking_io
 from ..utils.concurrency import synchronized
 from .config_sections import merge_auth_group, read_auth_group_entries, read_provider_entries
 
@@ -418,6 +419,7 @@ class ProviderService:
             )
         return normalized
 
+    @blocking_io
     def _is_available_hook_path(self, hook_path: str) -> bool:
         raw_hook_path = Path(hook_path)
         if raw_hook_path.is_absolute():

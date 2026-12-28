@@ -134,7 +134,7 @@
     ]
   },
   "index.html": {
-    "file": "assets/index-BvsJpjfi.js",
+    "file": "assets/index-ayvSVIVm.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -151,7 +151,7 @@
       "src/pages/LoginPage.vue"
     ],
     "css": [
-      "assets/index-CSsJE6FT.css"
+      "assets/index-CQ_niFwB.css"
     ]
   },
   "src/app/ExtensionPageHost.vue": {
@@ -214,7 +214,7 @@
     ]
   },
   "src/pages/ModelMappingsPage.vue": {
-    "file": "assets/ModelMappingsPage-Dj0imnUv.js",
+    "file": "assets/ModelMappingsPage-DK2XNa-Y.js",
     "name": "ModelMappingsPage",
     "src": "src/pages/ModelMappingsPage.vue",
     "isDynamicEntry": true,
@@ -231,7 +231,7 @@
       "_JsonImportDialog--Mcq-dml.js"
     ],
     "css": [
-      "assets/ModelMappingsPage-C6pNDBu5.css"
+      "assets/ModelMappingsPage-BJF8qDKv.css"
     ]
   },
   "src/pages/OAuthPage.vue": {
@@ -252,7 +252,7 @@
     ]
   },
   "src/pages/ProvidersPage.vue": {
-    "file": "assets/ProvidersPage-C1jBd40b.js",
+    "file": "assets/ProvidersPage-oGa6A2Xh.js",
     "name": "ProvidersPage",
     "src": "src/pages/ProvidersPage.vue",
     "isDynamicEntry": true,
@@ -270,11 +270,11 @@
       "_DesensitizationHelp-u9d50GuR.js"
     ],
     "css": [
-      "assets/ProvidersPage-BLHXHQ3N.css"
+      "assets/ProvidersPage-BVOyDXe1.css"
     ]
   },
   "src/pages/SettingsPage.vue": {
-    "file": "assets/SettingsPage-CQqNI00e.js",
+    "file": "assets/SettingsPage-B7m6CeEI.js",
     "name": "SettingsPage",
     "src": "src/pages/SettingsPage.vue",
     "isDynamicEntry": true,
@@ -285,7 +285,7 @@
       "_useLifetime-BlcsmgTG.js"
     ],
     "css": [
-      "assets/SettingsPage-C9IHFJhV.css"
+      "assets/SettingsPage-CXUzzM08.css"
     ]
   },
   "src/pages/StatisticsPage.vue": {

@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from datetime import datetime
 from io import BytesIO
 from ipaddress import ip_address
+from itertools import chain
 from typing import Any
 from urllib.parse import quote, urlsplit
 from xml.sax.saxutils import escape
@@ -18,9 +20,14 @@ from flask.typing import ResponseReturnValue
 
 from ..application.app_context import AppContext
 from ..services import AuthenticationService, LogService, SettingsService
+from ..utils.blocking_io import run_blocking
+from ..utils.local_time import parse_local_datetime
 from .controller_utils import require_json_object
 from .decorators import require_authentication
 from .ui import render_ui
+
+_INVALID_XML_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+_OVERVIEW_TABS = frozenset({"models", "model_usage", "response_model_usage", "ip_usage"})
 
 
 class WebController:
@@ -104,9 +111,16 @@ class WebController:
         del page_id
         return render_ui()
 
-    @staticmethod
-    def _get_multi_filter_values(name: str) -> list[str]:
-        return [value.strip() for value in request.args.getlist(name) if isinstance(value, str) and value.strip()]
+    def _dashboard_filters(self, *, ordered: bool = False) -> dict[str, Any]:
+        """在请求协程中提取筛选值，仓储与工作簿构造只接收普通数据。"""
+        args = request.args
+        self._validate_dashboard_date_range(args.get("start_date"), args.get("end_date"))
+        filters: dict[str, Any] = {"start_date": args.get("start_date"), "end_date": args.get("end_date")}
+        for key in ("username", "request_model", "target_model_id", "response_model", "ip_address"):
+            filters[key] = [value.strip() for value in args.getlist(key) if value.strip()] or None
+        if ordered:
+            filters.update(sort_key=args.get("sort_key"), sort_direction=args.get("sort_direction"))
+        return filters
 
     @staticmethod
     def _parse_dashboard_date(value: str | None, field_name: str) -> datetime:
@@ -153,39 +167,40 @@ class WebController:
     @staticmethod
     def _clean_excel_text(value: Any) -> str:
         """清理 XML 1.0 不支持的控制字符。"""
-        text = str(value if value is not None else "")
-        return "".join(char for char in text if char in {"\t", "\n", "\r"} or ord(char) >= 32)
+        return _INVALID_XML_CHARS.sub("", str(value if value is not None else ""))
 
     @classmethod
-    def _build_sheet_xml(cls, headers: list[str], rows: list[list[Any]]) -> str:
-        """构造单工作表 XML。"""
-        xml_rows = []
-        for row_index, row_values in enumerate([headers, *rows], start=1):
-            cells = []
-            for column_index, value in enumerate(row_values, start=1):
-                cell_ref = f"{cls._column_name(column_index)}{row_index}"
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    cells.append(f'<c r="{cell_ref}"><v>{value}</v></c>')
-                    continue
-
-                text = escape(cls._clean_excel_text(value))
-                cells.append(f'<c r="{cell_ref}" t="inlineStr"><is><t>{text}</t></is></c>')
-            xml_rows.append(f'<row r="{row_index}">{"".join(cells)}</row>')
-
-        return (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-            f"<sheetData>{''.join(xml_rows)}</sheetData>"
-            "</worksheet>"
-        )
+    def _write_sheet_xml(cls, archive: ZipFile, headers: list[str], rows: list[list[Any]]) -> None:
+        """分批压缩明细，避免在内存中同时保留整张工作表的 XML 文本和字节。"""
+        columns = [cls._column_name(index) for index in range(1, len(headers) + 1)]
+        with archive.open("xl/worksheets/sheet1.xml", "w") as sheet:
+            sheet.write(
+                b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData>'
+            )
+            batch = bytearray()
+            for index, values in enumerate(chain((headers,), rows), 1):
+                cells = [f'<row r="{index}">']
+                for column, value in zip(columns, values, strict=True):
+                    cell = f"{column}{index}"
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        cells.append(f'<c r="{cell}"><v>{value}</v></c>')
+                    else:
+                        text = escape(cls._clean_excel_text(value))
+                        cells.append(f'<c r="{cell}" t="inlineStr"><is><t>{text}</t></is></c>')
+                cells.append("</row>")
+                batch.extend("".join(cells).encode("utf-8"))
+                if len(batch) >= 64 * 1024:
+                    sheet.write(batch)
+                    batch.clear()
+            sheet.write(batch)
+            sheet.write(b"</sheetData></worksheet>")
 
     @classmethod
-    def _build_xlsx(cls, sheet_name: str, headers: list[str], rows: list[list[Any]]) -> bytes:
+    def _write_xlsx(cls, output: BytesIO, sheet_name: str, headers: list[str], rows: list[list[Any]]) -> None:
         """用标准库生成最小 xlsx 文件。"""
         safe_sheet_name = escape(sheet_name[:31] or "Sheet1")
-        sheet_xml = cls._build_sheet_xml(headers, rows)
-        output = BytesIO()
         with ZipFile(output, "w", ZIP_DEFLATED) as archive:
             archive.writestr(
                 "[Content_Types].xml",
@@ -225,8 +240,7 @@ class WebController:
  Target="worksheets/sheet1.xml"/>
 </Relationships>""",
             )
-            archive.writestr("xl/worksheets/sheet1.xml", sheet_xml)
-        return output.getvalue()
+            cls._write_sheet_xml(archive, headers, rows)
 
     @staticmethod
     def _dashboard_export_response(filename: str, content: bytes) -> ResponseReturnValue:
@@ -236,21 +250,9 @@ class WebController:
         return response
 
     @staticmethod
-    def _parse_log_time(value: Any) -> datetime | None:
-        text = str(value or "").strip()
-        if not text:
-            return None
-        for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
-            try:
-                return datetime.strptime(text, fmt)
-            except ValueError:
-                continue
-        return None
-
-    @classmethod
-    def _calculate_log_duration(cls, start_time: Any, end_time: Any) -> float:
-        start = cls._parse_log_time(start_time)
-        end = cls._parse_log_time(end_time)
+    def _calculate_log_duration(start_time: Any, end_time: Any) -> float:
+        start = parse_local_datetime(start_time)
+        end = parse_local_datetime(end_time)
         if start is None or end is None:
             return 0
         return round(max((end - start).total_seconds(), 0), 2)
@@ -287,146 +289,54 @@ class WebController:
 
     def get_statistics_overview(self) -> ResponseReturnValue:
         try:
-            self._validate_dashboard_date_range(request.args.get("start_date"), request.args.get("end_date"))
-            return jsonify(
-                self._log_service.get_overview(
-                    request.args.get("start_date"),
-                    request.args.get("end_date"),
-                    self._get_multi_filter_values("username") or None,
-                    self._get_multi_filter_values("request_model") or None,
-                    target_model_id=self._get_multi_filter_values("target_model_id") or None,
-                    response_model=self._get_multi_filter_values("response_model") or None,
-                    ip_address=self._get_multi_filter_values("ip_address") or None,
-                    interval=request.args.get("interval", "1d"),
-                )
-            )
+            filters = self._dashboard_filters()
+            result = self._log_service.get_overview(**filters, interval=request.args.get("interval", "1d"))
+            return run_blocking(self._app.json.response, result)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
             self._logger.error("Error getting statistics overview: %s", exc)
             return jsonify({"error": "Unable to load statistics overview"}), 500
 
-    def get_statistics(self) -> ResponseReturnValue:
+    def _usage_summary(self, query: Callable) -> ResponseReturnValue:
+        """汇总接口共用筛选与排序规则，结果整理和 JSON 编码在同一工作线程完成。"""
         try:
-            self._validate_dashboard_date_range(
-                request.args.get("start_date"),
-                request.args.get("end_date"),
-            )
-            usernames = self._get_multi_filter_values("username")
-            request_models = self._get_multi_filter_values("request_model")
-            self._logger.debug(
-                "Statistics queried: start_date=%s end_date=%s usernames=%s request_models=%s",
-                request.args.get("start_date"),
-                request.args.get("end_date"),
-                usernames,
-                request_models,
-            )
-            stats = self._log_service.get_statistics(
-                request.args.get("start_date"),
-                request.args.get("end_date"),
-                usernames or None,
-                request_models or None,
-                sort_key=request.args.get("sort_key"),
-                sort_direction=request.args.get("sort_direction"),
-                target_model_id=self._get_multi_filter_values("target_model_id") or None,
-                response_model=self._get_multi_filter_values("response_model") or None,
-                ip_address=self._get_multi_filter_values("ip_address") or None,
-            )
-            return jsonify(stats)
+            filters = self._dashboard_filters(ordered=True)
+            return run_blocking(lambda: self._app.json.response(query(**filters)))
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
-            self._logger.error("Error getting statistics: %s", exc)
+            self._logger.error("Error getting statistics summary: %s", exc)
             return jsonify({"error": str(exc)}), 500
+
+    def get_statistics(self) -> ResponseReturnValue:
+        return self._usage_summary(self._log_service.get_statistics)
 
     def get_user_usage_summary(self) -> ResponseReturnValue:
-        try:
-            self._validate_dashboard_date_range(
-                request.args.get("start_date"),
-                request.args.get("end_date"),
-            )
-            usernames = self._get_multi_filter_values("username")
-            request_models = self._get_multi_filter_values("request_model")
-            self._logger.debug(
-                "User usage summary queried: start_date=%s end_date=%s usernames=%s request_models=%s",
-                request.args.get("start_date"),
-                request.args.get("end_date"),
-                usernames,
-                request_models,
-            )
-            summary = self._log_service.get_user_usage_summary(
-                request.args.get("start_date"),
-                request.args.get("end_date"),
-                usernames or None,
-                request_models or None,
-                sort_key=request.args.get("sort_key"),
-                sort_direction=request.args.get("sort_direction"),
-                target_model_id=self._get_multi_filter_values("target_model_id") or None,
-                response_model=self._get_multi_filter_values("response_model") or None,
-                ip_address=self._get_multi_filter_values("ip_address") or None,
-            )
-            return jsonify(summary)
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except Exception as exc:
-            self._logger.error("Error getting user usage summary: %s", exc)
-            return jsonify({"error": str(exc)}), 500
+        return self._usage_summary(self._log_service.get_user_usage_summary)
 
     def get_api_key_usage_summary(self) -> ResponseReturnValue:
-        try:
-            self._validate_dashboard_date_range(
-                request.args.get("start_date"),
-                request.args.get("end_date"),
-            )
-            usernames = self._get_multi_filter_values("username")
-            request_models = self._get_multi_filter_values("request_model")
-            self._logger.debug(
-                "API key usage summary queried: start_date=%s end_date=%s usernames=%s request_models=%s",
-                request.args.get("start_date"),
-                request.args.get("end_date"),
-                usernames,
-                request_models,
-            )
-            summary = self._log_service.get_api_key_usage_summary(
-                request.args.get("start_date"),
-                request.args.get("end_date"),
-                usernames or None,
-                request_models or None,
-                sort_key=request.args.get("sort_key"),
-                sort_direction=request.args.get("sort_direction"),
-                target_model_id=self._get_multi_filter_values("target_model_id") or None,
-                response_model=self._get_multi_filter_values("response_model") or None,
-                ip_address=self._get_multi_filter_values("ip_address") or None,
-            )
-            return jsonify(summary)
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except Exception as exc:
-            self._logger.error("Error getting API key usage summary: %s", exc)
-            return jsonify({"error": str(exc)}), 500
+        return self._usage_summary(self._log_service.get_api_key_usage_summary)
 
     def export_statistics(self) -> ResponseReturnValue:
         try:
-            self._validate_dashboard_date_range(
-                request.args.get("start_date"),
-                request.args.get("end_date"),
-            )
-            usernames = self._get_multi_filter_values("username")
-            request_models = self._get_multi_filter_values("request_model")
             tab = str(request.args.get("tab") or "stats").strip()
-            sort_key = request.args.get("sort_key")
-            sort_direction = request.args.get("sort_direction")
+            filters = self._dashboard_filters(ordered=True)
+            filename, content = run_blocking(self._statistics_workbook, tab, filters)
+            return self._dashboard_export_response(filename, content)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except Exception as exc:
+            self._logger.error("Error exporting statistics: %s", exc)
+            return jsonify({"error": str(exc)}), 500
 
-            if tab in {"models", "model_usage", "response_model_usage", "ip_usage"}:
-                overview = self._log_service.get_overview(
-                    request.args.get("start_date"),
-                    request.args.get("end_date"),
-                    usernames or None,
-                    request_models or None,
-                    target_model_id=self._get_multi_filter_values("target_model_id") or None,
-                    response_model=self._get_multi_filter_values("response_model") or None,
-                    ip_address=self._get_multi_filter_values("ip_address") or None,
-                )
+    def _statistics_workbook(self, tab: str, filters: dict[str, Any]) -> tuple[str, bytes]:
+        """查询、整理和压缩在同一原生线程完成，避免大批量行处理阻塞 Hub。"""
+        with BytesIO() as output:
+            if tab in _OVERVIEW_TABS:
+                sort_key = filters.pop("sort_key")
+                sort_direction = filters.pop("sort_direction")
+                overview = self._log_service.get_overview(**filters)
                 if tab == "models":
                     data = overview["models"]
                     columns = [
@@ -502,17 +412,7 @@ class WebController:
                     for item in data
                 ]
             elif tab == "api_key_usage":
-                data = self._log_service.get_api_key_usage_summary(
-                    request.args.get("start_date"),
-                    request.args.get("end_date"),
-                    usernames or None,
-                    request_models or None,
-                    sort_key=sort_key,
-                    sort_direction=sort_direction,
-                    target_model_id=self._get_multi_filter_values("target_model_id") or None,
-                    response_model=self._get_multi_filter_values("response_model") or None,
-                    ip_address=self._get_multi_filter_values("ip_address") or None,
-                )
+                data = self._log_service.get_api_key_usage_summary(**filters)
                 headers = [
                     "KEY 名称",
                     "KEY",
@@ -550,17 +450,7 @@ class WebController:
                 sheet_name = "KEY 用量"
                 file_prefix = "api-key-usage"
             elif tab == "user_usage":
-                data = self._log_service.get_user_usage_summary(
-                    request.args.get("start_date"),
-                    request.args.get("end_date"),
-                    usernames or None,
-                    request_models or None,
-                    sort_key=sort_key,
-                    sort_direction=sort_direction,
-                    target_model_id=self._get_multi_filter_values("target_model_id") or None,
-                    response_model=self._get_multi_filter_values("response_model") or None,
-                    ip_address=self._get_multi_filter_values("ip_address") or None,
-                )
+                data = self._log_service.get_user_usage_summary(**filters)
                 headers = [
                     "用户名",
                     "请求数",
@@ -593,17 +483,7 @@ class WebController:
                 sheet_name = "用户用量"
                 file_prefix = "user-usage"
             elif tab == "logs":
-                data = self._log_service.get_all_request_logs(
-                    request.args.get("start_date"),
-                    request.args.get("end_date"),
-                    usernames or None,
-                    request_models or None,
-                    sort_key=sort_key,
-                    sort_direction=sort_direction,
-                    target_model_id=self._get_multi_filter_values("target_model_id") or None,
-                    response_model=self._get_multi_filter_values("response_model") or None,
-                    ip_address=self._get_multi_filter_values("ip_address") or None,
-                )
+                data = self._log_service.get_all_request_logs(**filters)
                 headers = [
                     "IP",
                     "用户名",
@@ -660,17 +540,7 @@ class WebController:
                 sheet_name = "请求明细"
                 file_prefix = "request-logs"
             else:
-                data = self._log_service.get_statistics(
-                    request.args.get("start_date"),
-                    request.args.get("end_date"),
-                    usernames or None,
-                    request_models or None,
-                    sort_key=sort_key,
-                    sort_direction=sort_direction,
-                    target_model_id=self._get_multi_filter_values("target_model_id") or None,
-                    response_model=self._get_multi_filter_values("response_model") or None,
-                    ip_address=self._get_multi_filter_values("ip_address") or None,
-                )
+                data = self._log_service.get_statistics(**filters)
                 headers = [
                     "IP",
                     "用户名",
@@ -726,15 +596,10 @@ class WebController:
                         ),
                     ]
                 rows = self._usage_export_rows(headers, rows, data)
-            content = self._build_xlsx(sheet_name, headers, rows)
+            self._write_xlsx(output, sheet_name, headers, rows)
             filename = f"{file_prefix}-{datetime.now().strftime('%Y%m%d%H%M%S')}.xlsx"
             self._logger.debug("Statistics exported: tab=%s rows=%s filename=%s", tab, len(rows), filename)
-            return self._dashboard_export_response(filename, content)
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except Exception as exc:
-            self._logger.error("Error exporting statistics: %s", exc)
-            return jsonify({"error": str(exc)}), 500
+            return filename, output.getvalue()
 
     @classmethod
     def _usage_export_rows(
@@ -784,26 +649,13 @@ class WebController:
 
     def export_daily_stats(self) -> ResponseReturnValue:
         try:
-            start_date = request.args.get("start_date")
-            end_date = request.args.get("end_date")
-            self._validate_dashboard_date_range(start_date, end_date)
-            usernames = self._get_multi_filter_values("username")
-            request_models = self._get_multi_filter_values("request_model")
-            result = self._log_service.export_daily_stats(
-                start_date,
-                end_date,
-                usernames or None,
-                request_models or None,
-                target_model_id=self._get_multi_filter_values("target_model_id") or None,
-                response_model=self._get_multi_filter_values("response_model") or None,
-                ip_address=self._get_multi_filter_values("ip_address") or None,
-            )
+            result = self._log_service.export_daily_stats(**self._dashboard_filters())
             self._logger.debug(
                 "Statistics JSON exported: request_logs=%s daily_request_stats=%s",
                 len(result.get("request_logs", [])),
                 len(result.get("daily_request_stats", [])),
             )
-            return jsonify(result)
+            return run_blocking(self._app.json.response, result)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
@@ -838,27 +690,7 @@ class WebController:
             return jsonify({"error": "page and page_size must be integers"}), 400
 
         try:
-            usernames = self._get_multi_filter_values("username")
-            request_models = self._get_multi_filter_values("request_model")
-            self._validate_dashboard_date_range(
-                request.args.get("start_date"),
-                request.args.get("end_date"),
-            )
-            self._logger.debug("Request logs queried: page=%s, page_size=%s", page, page_size)
-
-            logs = self._log_service.get_request_logs(
-                page,
-                page_size,
-                request.args.get("start_date"),
-                request.args.get("end_date"),
-                usernames or None,
-                request_models or None,
-                sort_key=request.args.get("sort_key"),
-                sort_direction=request.args.get("sort_direction"),
-                target_model_id=self._get_multi_filter_values("target_model_id") or None,
-                response_model=self._get_multi_filter_values("response_model") or None,
-                ip_address=self._get_multi_filter_values("ip_address") or None,
-            )
+            logs = self._log_service.get_request_logs(page, page_size, **self._dashboard_filters(ordered=True))
             return jsonify(logs)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400

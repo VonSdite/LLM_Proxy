@@ -407,6 +407,7 @@ class ApplicationCloseTests(unittest.TestCase):
         events = []
         application = Application.__new__(Application)
         application._listener_runtime = SimpleNamespace(close=lambda: events.append("listener"))
+        application._codex_oauth_service = SimpleNamespace(close=lambda: events.append("oauth"))
         application._admin_extension_manager = SimpleNamespace(close=lambda: events.append("extensions"))
         application._agent_config_service = SimpleNamespace(close=lambda: events.append("agent"))
         application._llm_recording_service = SimpleNamespace(close=lambda: events.append("recording"))
@@ -414,7 +415,7 @@ class ApplicationCloseTests(unittest.TestCase):
 
         application.close()
 
-        self.assertEqual(events, ["listener", "extensions", "agent", "recording", "logs"])
+        self.assertEqual(events, ["listener", "oauth", "extensions", "agent", "recording", "logs"])
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from ..proxy_core.contracts import DownstreamChunk
+from ..proxy_core.stream_text import accumulated_text, append_text_delta
 from .annotation_utils import chat_annotations_to_responses, copy_logprobs
 from .event_chunk_utils import build_json_event_chunk as _emit_event
 from .reasoning_utils import (
@@ -442,7 +443,7 @@ def translate_openai_chat_stream_payload_to_responses(
         if reasoning_content:
             outputs.extend(_ensure_reasoning_open(state))
             reasoning_state = state["reasoning"]
-            reasoning_state["text"] += reasoning_content
+            append_text_delta(reasoning_state, "text", reasoning_content)
             outputs.append(
                 _emit_event(
                     "response.reasoning_summary_text.delta",
@@ -463,7 +464,7 @@ def translate_openai_chat_stream_payload_to_responses(
                 outputs.extend(_finalize_reasoning(state))
             outputs.extend(_ensure_message_open(state))
             message_state = state["message"]
-            message_state["content"] += content
+            append_text_delta(message_state, "content", content)
             choice_logprobs = choice.get("logprobs")
             logprobs = copy_logprobs(choice_logprobs.get("content")) if isinstance(choice_logprobs, dict) else []
             if logprobs:
@@ -512,7 +513,7 @@ def translate_openai_chat_stream_payload_to_responses(
                     _update_responses_tool_identity(tool_state, tool_name, original_request)
                 arguments_delta = custom.get("input") if custom else function.get("arguments")
                 if isinstance(arguments_delta, str) and arguments_delta:
-                    tool_state["arguments"] += arguments_delta
+                    append_text_delta(tool_state, "arguments", arguments_delta)
                     if not tool_state.get("custom"):
                         outputs.append(
                             _emit_event(
@@ -775,7 +776,7 @@ def _finalize_message(state: dict[str, Any]) -> list[DownstreamChunk]:
     if not message_state.get("opened") or message_state.get("done"):
         return []
 
-    text = str(message_state.get("content") or "")
+    text = accumulated_text(message_state, "content")
     logprobs = copy_logprobs(message_state.get("logprobs"))
     output_index = int(message_state.get("output_index") or 0)
     item_id = str(message_state.get("item_id") or "")
@@ -827,7 +828,7 @@ def _finalize_reasoning(state: dict[str, Any]) -> list[DownstreamChunk]:
     if not reasoning_state.get("opened") or reasoning_state.get("done"):
         return []
 
-    text = str(reasoning_state.get("text") or "")
+    text = accumulated_text(reasoning_state, "text")
     output_index = int(reasoning_state.get("output_index") or 0)
     item_id = str(reasoning_state.get("item_id") or "")
     reasoning_state["done"] = True
@@ -872,7 +873,7 @@ def _finalize_tool_calls(state: dict[str, Any]) -> list[DownstreamChunk]:
         tool_state = state["tool_calls"][tool_index]
         if tool_state.get("done"):
             continue
-        arguments = str(tool_state.get("arguments") or ("" if tool_state.get("custom") else "{}"))
+        arguments = accumulated_text(tool_state, "arguments") or ("" if tool_state.get("custom") else "{}")
         if tool_state.get("custom"):
             custom_input = _unwrap_custom_tool_arguments(arguments)
             outputs.append(
@@ -990,7 +991,7 @@ def _build_output_items(state: dict[str, Any]) -> list[dict[str, Any]]:
                             "type": "output_text",
                             "annotations": [],
                             "logprobs": copy_logprobs(message_state.get("logprobs")),
-                            "text": str(message_state.get("content") or ""),
+                            "text": accumulated_text(message_state, "content"),
                         }
                     ],
                 },
@@ -1004,7 +1005,7 @@ def _build_output_items(state: dict[str, Any]) -> list[dict[str, Any]]:
                 {
                     "id": reasoning_state.get("item_id"),
                     "type": "reasoning",
-                    "summary": [{"type": "summary_text", "text": str(reasoning_state.get("text") or "")}],
+                    "summary": [{"type": "summary_text", "text": accumulated_text(reasoning_state, "text")}],
                 },
             )
         )
@@ -1014,7 +1015,7 @@ def _build_output_items(state: dict[str, Any]) -> list[dict[str, Any]]:
                 "id": tool_state.get("item_id"),
                 "type": "custom_tool_call",
                 "status": "completed",
-                "input": _unwrap_custom_tool_arguments(str(tool_state.get("arguments") or "{}")),
+                "input": _unwrap_custom_tool_arguments(accumulated_text(tool_state, "arguments") or "{}"),
                 "call_id": tool_state.get("call_id"),
                 "name": tool_state.get("name"),
             }
@@ -1029,7 +1030,7 @@ def _build_output_items(state: dict[str, Any]) -> list[dict[str, Any]]:
                     "id": tool_state.get("item_id"),
                     "type": "function_call",
                     "status": "completed",
-                    "arguments": str(tool_state.get("arguments") or "{}"),
+                    "arguments": accumulated_text(tool_state, "arguments") or "{}",
                     "call_id": tool_state.get("call_id"),
                     "name": tool_state.get("name"),
                 },

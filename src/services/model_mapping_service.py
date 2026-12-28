@@ -16,11 +16,12 @@ from gevent.lock import RLock
 from ..application.app_context import AppContext
 from ..config.model_mapping_config import (
     MODEL_MAPPING_ID_MAX_LENGTH,
+    MODEL_MAPPING_ID_PATTERN,
     MODEL_MAPPING_STRATEGY_STICKY_FAILOVER,
     ModelMappingSchema,
     normalize_model_mapping_id,
 )
-from ..repositories.model_mapping_repository import ModelMappingRepository
+from ..repositories.model_mapping_repository import MappingSnapshot, ModelMappingRepository
 from ..utils.concurrency import synchronized
 from ..utils.local_time import format_local_datetime, now_local_datetime, parse_local_datetime
 
@@ -46,6 +47,7 @@ class SelectedModelMappingTarget:
     mapping_id: str
     target_model_id: str
     is_fallback: bool = False
+    safe_desensitization_enabled: bool = False
 
 
 class ModelMappingService:
@@ -83,11 +85,11 @@ class ModelMappingService:
         """返回当前生效的映射 ID；映射 ID 可以覆盖同名 OAuth 模型。"""
         if not self.is_enabled():
             return ()
-        return tuple(sorted(mapping["id"] for mapping in self._repository.list_mappings() if mapping["enabled"]))
+        return self._repository.list_mapping_ids(enabled_only=True)
 
     def list_defined_mapping_ids(self) -> tuple[str, ...]:
         """返回全部已定义映射 ID，供权限持久化目录使用。"""
-        return tuple(sorted(mapping["id"] for mapping in self._repository.list_mappings()))
+        return self._repository.list_mapping_ids()
 
     def list_model_names(self) -> tuple[str, ...]:
         """按模型目录协议返回当前生效映射 ID。"""
@@ -98,18 +100,19 @@ class ModelMappingService:
         if not self.is_enabled():
             return ()
         image_model_ids = set(self._read_oauth_catalog_ids(self._codex_oauth_service, "list_image_models"))
-        return tuple(
-            sorted(
-                mapping["id"]
-                for mapping in self._repository.list_mappings()
-                if mapping["enabled"] and any(target["model_id"] in image_model_ids for target in mapping["targets"])
-            )
-        )
+        if not image_model_ids:
+            return ()
+        return self._repository.list_enabled_mappings_for_targets(image_model_ids)
 
     def has_mapping(self, mapping_id: str) -> bool:
         """判断映射 ID 是否可用于路由。"""
         normalized_id = str(mapping_id or "").strip()
-        return normalized_id in set(self.list_mapping_ids())
+        # Provider 的“名称/模型”不符合映射 ID 语法，可直接进入下一层路由。
+        if not self.is_enabled() or len(normalized_id) > MODEL_MAPPING_ID_MAX_LENGTH:
+            return False
+        return bool(MODEL_MAPPING_ID_PATTERN.fullmatch(normalized_id)) and self._repository.is_mapping_enabled(
+            normalized_id
+        )
 
     def is_safe_desensitization_enabled(self, mapping_id: str) -> bool:
         """读取映射级安全脱敏开关；映射不存在时视为关闭。"""
@@ -126,16 +129,21 @@ class ModelMappingService:
 
     def list_mappings(self) -> list[dict[str, Any]]:
         """返回包含运行状态的模型映射列表。"""
-        available_targets = set(self.list_available_target_model_ids())
         conflicts = self._list_oauth_catalog_conflicts()
+        available_targets = set(self._provider_manager.list_model_names()).union(conflicts)
         return [
-            self._enrich_mapping(mapping, available_targets, conflicts) for mapping in self._repository.list_mappings()
+            self._enrich_mapping(snapshot, available_targets, conflicts)
+            for snapshot in self._repository.list_snapshots()
         ]
 
     def get_mapping(self, mapping_id: str) -> dict[str, Any] | None:
         """按 ID 返回包含运行状态的模型映射。"""
-        normalized_id = str(mapping_id or "").strip()
-        return next((item for item in self.list_mappings() if item["id"] == normalized_id), None)
+        snapshot = self._repository.get_snapshot(str(mapping_id or "").strip())
+        if snapshot is None:
+            return None
+        conflicts = self._list_oauth_catalog_conflicts()
+        available_targets = set(self._provider_manager.list_model_names()).union(conflicts)
+        return self._enrich_mapping(snapshot, available_targets, conflicts)
 
     @synchronized("_state_lock")
     def create_mapping(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -188,7 +196,7 @@ class ModelMappingService:
         source = self._repository.get_mapping(normalized_mapping_id)
         if source is None:
             raise ValueError(f"模型映射不存在: {normalized_mapping_id}")
-        existing_ids = {mapping["id"] for mapping in self._repository.list_mappings()}
+        existing_ids = set(self.list_defined_mapping_ids())
         copied_id = self._build_unique_mapping_id(normalized_mapping_id, existing_ids)
         copied = self._build_mapping(
             {
@@ -287,17 +295,15 @@ class ModelMappingService:
         if not isinstance(raw_mappings, list) or not raw_mappings:
             raise ValueError("模型映射导入内容不能为空")
         mappings = [self._build_mapping(item) for item in raw_mappings]
-        existing_ids = {mapping["id"] for mapping in self._repository.list_mappings()}
-        imported_ids: set[str] = set()
+        occupied_ids = set(self.list_defined_mapping_ids())
         normalized_mappings = []
         mapping_ids = []
         for mapping in mappings:
             mapping_id = mapping.id
-            occupied_ids = existing_ids | imported_ids
             if mapping_id in occupied_ids:
                 mapping_id = self._build_unique_mapping_id(mapping_id, occupied_ids)
                 mapping = self._build_mapping({**mapping.to_mapping(), "id": mapping_id})
-            imported_ids.add(mapping_id)
+            occupied_ids.add(mapping_id)
             mapping_ids.append(mapping_id)
             normalized_mappings.append(mapping)
         self._repository.import_mappings(normalized_mappings)
@@ -308,14 +314,13 @@ class ModelMappingService:
     def acquire_target(self, mapping_id: str, excluded_target_ids: Iterable[str] = ()) -> SelectedModelMappingTarget:
         """按映射策略选择目标，故障回退遵守仍有效的 429 冷却。"""
         normalized_id = normalize_model_mapping_id(mapping_id)
-        if not self.has_mapping(normalized_id):
+        snapshot = self._repository.get_snapshot(normalized_id) if self.is_enabled() else None
+        if snapshot is None or not snapshot.definition["enabled"]:
             raise ValueError(f"模型映射不可用: {normalized_id}")
-        mapping = self._repository.get_mapping(normalized_id)
-        if mapping is None:
-            raise ValueError(f"模型映射不存在: {normalized_id}")
+        mapping = snapshot.definition
         excluded = set(excluded_target_ids)
-        available_runtime_ids = set(self._list_runtime_target_model_ids())
-        runtime_states = self._repository.list_target_runtime_states(normalized_id)
+        available_runtime_ids = self._available_runtime_ids(mapping["targets"])
+        runtime_states = snapshot.runtime_states
         now = now_local_datetime()
         eligible_targets = [
             target
@@ -340,7 +345,7 @@ class ModelMappingService:
                 raise ModelMappingCooldownError(max(1, math.ceil((min(cooldowns.values()) - now).total_seconds())))
         if not candidates:
             raise ValueError(f"模型映射没有可用目标: {normalized_id}")
-        current_target_id = self._repository.get_current_target(normalized_id)
+        current_target_id = snapshot.current_target_id
         selected = None
         if mapping["strategy"] == MODEL_MAPPING_STRATEGY_STICKY_FAILOVER and not using_failure_fallback:
             selected = next((target for target in candidates if target["model_id"] == current_target_id), None)
@@ -348,19 +353,27 @@ class ModelMappingService:
             selected = min(candidates, key=lambda item: (-int(item["priority"]), int(item["sort_order"])))
         if selected["model_id"] != current_target_id:
             self._repository.set_current_target(normalized_id, selected["model_id"])
-        return SelectedModelMappingTarget(normalized_id, selected["model_id"], is_fallback=using_failure_fallback)
+        return SelectedModelMappingTarget(
+            normalized_id,
+            selected["model_id"],
+            is_fallback=using_failure_fallback,
+            safe_desensitization_enabled=mapping["safe_desensitization_enabled"],
+        )
 
     @synchronized("_state_lock")
     def record_success(self, selection: SelectedModelMappingTarget) -> None:
         """清理成功目标的运行故障状态并记录当前目标。"""
-        mapping = self._repository.get_mapping(selection.mapping_id)
-        if mapping is None or not any(target["model_id"] == selection.target_model_id for target in mapping["targets"]):
+        snapshot = self._repository.get_snapshot(selection.mapping_id)
+        if snapshot is None or not any(
+            target["model_id"] == selection.target_model_id for target in snapshot.definition["targets"]
+        ):
             return
-        runtime = self._repository.list_target_runtime_states(selection.mapping_id).get(selection.target_model_id, {})
+        runtime = snapshot.runtime_states.get(selection.target_model_id, {})
         if self._rate_limit_deadline(runtime, now_local_datetime()) is not None:
             return
         self._repository.restore_target(selection.mapping_id, selection.target_model_id)
-        self._repository.set_current_target(selection.mapping_id, selection.target_model_id)
+        if snapshot.current_target_id != selection.target_model_id:
+            self._repository.set_current_target(selection.mapping_id, selection.target_model_id)
 
     @staticmethod
     def _rate_limit_deadline(runtime, now):
@@ -376,14 +389,11 @@ class ModelMappingService:
             target_model_ids.update(self._read_oauth_catalog_ids(self._codex_oauth_service, "list_image_models"))
 
         restored_count = 0
-        for mapping in self._repository.list_mappings():
-            runtime_states = self._repository.list_target_runtime_states(mapping["id"])
-            for target in mapping["targets"]:
-                target_model_id = target["model_id"]
-                runtime = runtime_states.get(target_model_id, {})
+        for snapshot in self._repository.list_snapshots():
+            for target_model_id, runtime in snapshot.runtime_states.items():
                 if target_model_id not in target_model_ids or not self._is_codex_quota_cooldown(runtime):
                     continue
-                self._repository.restore_target(mapping["id"], target_model_id)
+                self._repository.restore_target(snapshot.definition["id"], target_model_id)
                 restored_count += 1
         if restored_count:
             self._logger.info("Codex quota recovery restored model mapping targets: count=%s", restored_count)
@@ -400,12 +410,13 @@ class ModelMappingService:
         response_headers: Mapping[str, Any] | None = None,
     ) -> None:
         """按失败类型更新目标状态，并让下一次选择推进目标。"""
-        mapping = self._repository.get_mapping(selection.mapping_id)
-        if mapping is None:
+        snapshot = self._repository.get_snapshot(selection.mapping_id)
+        if snapshot is None:
             return
+        mapping = snapshot.definition
         if not any(target["model_id"] == selection.target_model_id for target in mapping["targets"]):
             return
-        runtime = self._repository.list_target_runtime_states(selection.mapping_id).get(selection.target_model_id, {})
+        runtime = snapshot.runtime_states.get(selection.target_model_id, {})
         failure_action = self._classify_failure_action(status_code)
         rate_limit_deadline = self._rate_limit_deadline(runtime, now_local_datetime())
         if rate_limit_deadline is not None and status_code != 429 and failure_action != "auto_disable":
@@ -502,12 +513,13 @@ class ModelMappingService:
 
     def _enrich_mapping(
         self,
-        mapping: dict[str, Any],
+        snapshot: MappingSnapshot,
         available_targets: set[str],
         conflicts: dict[str, str],
     ) -> dict[str, Any]:
-        runtime_states = self._repository.list_target_runtime_states(mapping["id"])
-        current_target_id = self._repository.get_current_target(mapping["id"])
+        mapping = snapshot.definition
+        runtime_states = snapshot.runtime_states
+        current_target_id = snapshot.current_target_id
         now = now_local_datetime()
         targets = []
         for target in mapping["targets"]:
@@ -566,12 +578,14 @@ class ModelMappingService:
         last_error_message = str(runtime.get("last_error_message") or "").strip().lower()
         return is_rate_limited and last_error_message.startswith("codex oauth account quota exhausted")
 
-    def _list_runtime_target_model_ids(self) -> tuple[str, ...]:
-        provider_ids = tuple(self._provider_manager.list_model_names())
-        codex_ids = self._safe_list_runtime_ids(self._codex_oauth_service, "list_model_names")
-        codex_image_ids = self._safe_list_runtime_ids(self._codex_oauth_service, "list_image_model_names")
-        claude_ids = self._safe_list_runtime_ids(self._claude_oauth_service, "list_model_names")
-        return tuple(sorted(dict.fromkeys([*provider_ids, *codex_ids, *codex_image_ids, *claude_ids])))
+    def _available_runtime_ids(self, targets: list[dict[str, Any]]) -> set[str]:
+        """目标均可通过 Provider 路由时，选择过程无需访问 OAuth 文件。"""
+        available = set(self._provider_manager.list_model_names())
+        if not all(target["model_id"] in available for target in targets):
+            available.update(self._safe_list_runtime_ids(self._codex_oauth_service, "list_model_names"))
+            available.update(self._safe_list_runtime_ids(self._codex_oauth_service, "list_image_model_names"))
+            available.update(self._safe_list_runtime_ids(self._claude_oauth_service, "list_model_names"))
+        return available
 
     def _list_oauth_catalog_conflicts(self) -> dict[str, str]:
         conflicts: dict[str, str] = {}

@@ -35,27 +35,34 @@ interface ModelRow {
   testing: boolean
 }
 let sequence = 0
+const initiallyHidden = new Set(props.provider.hidden_model_list)
 const rows = ref<ModelRow[]>(
   props.provider.model_list.map((model) => ({
     id: String(++sequence),
     model,
-    visible: !props.provider.hidden_model_list?.includes(model),
+    visible: !initiallyHidden.has(model),
     testing: false,
   })),
 )
 const dirty = useDraftChanges(() => rows.value.map(({ model, visible }) => ({ model, visible })))
-watch(dirty, (value) => emit('dirty-change', value), { flush: 'sync' })
+// 批量显示、隐藏或整理时，在同一轮更新中只比较一次完整草稿。
+watch(dirty, (value) => emit('dirty-change', value))
 const selected = ref<string[]>([])
+const selectedIds = computed(() => new Set(selected.value))
 const root = ref<HTMLElement>()
 const authEntry = ref('')
 const fetching = ref(false)
 const testing = computed(() => rows.value.some((row) => row.testing))
 const bulkTesting = ref(false)
 const selectionTesting = computed(() =>
-  rows.value.some((row) => selected.value.includes(row.id) && row.testing),
+  rows.value.some((row) => row.testing && selectedIds.value.has(row.id)),
 )
 const error = ref('')
 const fetched = ref<string[]>()
+const initialFetched = computed(() => {
+  const existing = new Set(rows.value.map((row) => row.model.trim()))
+  return fetched.value?.filter((model) => existing.has(model)) ?? []
+})
 const editing = ref(false)
 const modelSource = ref('')
 function editModels() {
@@ -192,23 +199,18 @@ function visibility(row: ModelRow, visible: boolean) {
   row.visible = visible
   publish()
 }
-function add(models = ['']) {
-  for (const model of models) {
-    if (model && rows.value.some((row) => row.model.trim() === model)) continue
-    rows.value.push({ id: String(++sequence), model, visible: true, testing: false })
-  }
-  publish()
-}
 async function addRow() {
-  add()
-  const id = rows.value.at(-1)!.id
+  const id = String(++sequence)
+  rows.value.push({ id, model: '', visible: true, testing: false })
+  publish()
   await nextTick()
   root.value?.querySelector<HTMLInputElement>(`input[aria-label="模型 ${id}"]`)?.focus()
 }
 function remove(ids: string[]) {
+  const removed = new Set(ids)
   ids.forEach((id) => controllers.get(id)?.abort())
-  rows.value = rows.value.filter((row) => !ids.includes(row.id))
-  selected.value = selected.value.filter((id) => !ids.includes(id))
+  rows.value = rows.value.filter((row) => !removed.has(row.id))
+  selected.value = selected.value.filter((id) => !removed.has(id))
   publish()
 }
 function reorder(move: RowMove) {
@@ -282,15 +284,22 @@ function applyFetched(models: string[]) {
       .map((row) => row.id),
   )
   removed.forEach((id) => controllers.get(id)?.abort())
-  rows.value = rows.value.filter((row) => !removed.has(row.id))
+  const next = rows.value.filter((row) => !removed.has(row.id))
+  const existing = new Set(next.map((row) => row.model.trim()))
+  for (const model of chosen) {
+    if (!existing.has(model))
+      next.push({ id: String(++sequence), model, visible: true, testing: false })
+  }
+  rows.value = next
   selected.value = selected.value.filter((id) => !removed.has(id))
-  add(models)
+  publish()
   fetched.value = undefined
 }
 async function test(ids: string[], bulk = false) {
   if (props.disabled || (bulk && bulkTesting.value) || !ready()) return
+  const requested = new Set(ids)
   const targets = rows.value.filter(
-    (row) => ids.includes(row.id) && row.model.trim() && !row.testing,
+    (row) => requested.has(row.id) && row.model.trim() && !row.testing,
   )
   if (!targets.length) {
     error.value = '请选择至少一个模型'
@@ -520,7 +529,7 @@ async function test(ids: string[], bulk = false) {
       v-if="fetched"
       title="选择上游模型"
       :models="fetched"
-      :initial="fetched.filter((model) => rows.some((row) => row.model.trim() === model))"
+      :initial="initialFetched"
       @close="fetched = undefined"
       @apply="applyFetched"
     />

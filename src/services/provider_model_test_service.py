@@ -8,14 +8,17 @@ import json
 import re
 import time
 from collections.abc import Iterator, Mapping
+from contextlib import suppress
 from typing import Any
 
 import requests
+from gevent import Timeout
 
 from ..application.app_context import AppContext
 from ..config.provider_config import SUPPORTED_PROVIDER_FIELDS, ProviderConfigSchema
 from ..config.provider_runtime_factory import ProviderRuntimeFactory
 from ..executors import OpenedUpstreamResponse, build_default_executor_registry
+from ..external.stream_probe import iter_stream_bytes
 from ..hooks import HookContext, HookErrorType
 from ..proxy_core import decode_stream_events
 from ..proxy_core.usage import create_usage_meta, merge_usage_meta
@@ -24,6 +27,7 @@ from ..translators.reasoning_utils import openai_reasoning_effort_to_claude_thin
 from ..utils.http_headers import merge_http_headers, normalize_http_headers
 from ..utils.local_time import now_local_datetime
 from ..utils.net import build_requests_proxy_settings, build_requests_request_proxies
+from ..utils.proxy_warning import close_response
 from ..utils.request_metrics import output_tps
 from ..utils.upstream_limits import sleep_before_retry
 from .log_service import LogService
@@ -181,7 +185,6 @@ class ProviderModelTestService:
             # 每次尝试独立收集用量，失败响应的缓存和计时不进入最终成功记录。
             response_meta.clear()
             response_meta.update(self._create_empty_meta())
-            opened: OpenedUpstreamResponse | None = None
             try:
                 headers, benchmark_request, translated_request, request_ctx = self._build_upstream_request(
                     provider,
@@ -203,70 +206,73 @@ class ProviderModelTestService:
                     )
                 )
                 request_started_at = time.perf_counter()
-                opened = self._open_upstream_response(
-                    provider,
-                    headers,
-                    translated_request,
-                    requested_stream=request_ctx.stream,
-                    request_proxies=request_proxies,
-                    timeout_seconds=provider.timeout_seconds,
-                    verify_ssl=provider.verify_ssl,
-                )
-
-                if opened.status_code >= 400:
-                    error_message = self._consume_error_response(opened)
+                # 持续心跳不会触发 socket 读超时，每次模型探测还需独立的总时限。
+                with Timeout(provider.timeout_seconds, requests.Timeout("Model test deadline exceeded")):
+                    opened = self._open_upstream_response(
+                        provider,
+                        headers,
+                        translated_request,
+                        requested_stream=request_ctx.stream,
+                        request_proxies=request_proxies,
+                        timeout_seconds=provider.timeout_seconds,
+                        verify_ssl=provider.verify_ssl,
+                    )
                     try:
-                        opened.response.close()
-                    except Exception:
-                        pass
-                    previous_status_code = opened.status_code
-                    previous_error_type = HookErrorType.TRANSPORT_ERROR
-                    last_error_message = error_message
-                    if (
-                        attempt + 1 < max_retries
-                        and not use_completion_token_limit
-                        and provider.source_format == "openai_chat"
-                        and "max_tokens" in translated_request
-                        and "max_completion_tokens" not in translated_request
-                        and self._requires_completion_token_limit(opened.status_code, error_message)
-                    ):
-                        # 仅按上游明确的参数替换建议重试，状态局限于本次模型测试。
-                        use_completion_token_limit = True
-                        continue
-                    if (
-                        attempt + 1 < max_retries
-                        and self._should_retry_status_code(opened.status_code)
-                        and sleep_before_retry(attempt, getattr(opened.response, "headers", {}))
-                    ):
-                        continue
-                    return self._build_failure_result(
-                        model_name=model_name,
-                        response_model=None,
-                        error=error_message,
-                    )
+                        if opened.status_code < 400:
+                            response_meta["http_status"] = opened.status_code
+                            response_meta["is_stream"] = opened.is_stream
+                            if opened.is_stream:
+                                return self._collect_stream_result(
+                                    opened=opened,
+                                    provider=provider,
+                                    model_name=model_name,
+                                    original_request=benchmark_request,
+                                    translated_request=translated_request,
+                                    translator=translator,
+                                    request_started_at=request_started_at,
+                                    meta=response_meta,
+                                )
 
-                response_meta["http_status"] = opened.status_code
-                response_meta["is_stream"] = opened.is_stream
-                if opened.is_stream:
-                    return self._collect_stream_result(
-                        opened=opened,
-                        provider=provider,
-                        model_name=model_name,
-                        original_request=benchmark_request,
-                        translated_request=translated_request,
-                        translator=translator,
-                        request_started_at=request_started_at,
-                        meta=response_meta,
-                    )
+                            return self._collect_nonstream_result(
+                                opened=opened,
+                                model_name=model_name,
+                                original_request=benchmark_request,
+                                translated_request=translated_request,
+                                translator=translator,
+                                meta=response_meta,
+                                request_started_at=request_started_at,
+                            )
+                        error_message = self._consume_error_response(opened)
+                        status_code = opened.status_code
+                        response_headers = getattr(opened.response, "headers", {})
+                    finally:
+                        with suppress(Exception):
+                            close_response(opened.response)
 
-                return self._collect_nonstream_result(
-                    opened=opened,
+                previous_status_code = status_code
+                previous_error_type = HookErrorType.TRANSPORT_ERROR
+                last_error_message = error_message
+                if (
+                    attempt + 1 < max_retries
+                    and not use_completion_token_limit
+                    and provider.source_format == "openai_chat"
+                    and "max_tokens" in translated_request
+                    and "max_completion_tokens" not in translated_request
+                    and self._requires_completion_token_limit(status_code, error_message)
+                ):
+                    # 仅按上游明确的参数替换建议重试，状态局限于本次模型测试。
+                    use_completion_token_limit = True
+                    continue
+                if (
+                    attempt + 1 < max_retries
+                    and self._should_retry_status_code(status_code)
+                    and sleep_before_retry(attempt, response_headers)
+                ):
+                    continue
+                return self._build_failure_result(
                     model_name=model_name,
-                    original_request=benchmark_request,
-                    translated_request=translated_request,
-                    translator=translator,
-                    meta=response_meta,
-                    request_started_at=request_started_at,
+                    response_model=None,
+                    error=error_message,
                 )
             except requests.RequestException as exc:
                 previous_error_type = self._classify_request_error(exc)
@@ -284,13 +290,6 @@ class ProviderModelTestService:
                     response_model=None,
                     error=str(exc) or "Provider model test failed",
                 )
-            finally:
-                if opened is not None and not opened.is_stream:
-                    try:
-                        opened.response.close()
-                    except Exception:
-                        pass
-
         return self._build_failure_result(
             model_name=model_name,
             response_model=None,
@@ -431,36 +430,30 @@ class ProviderModelTestService:
 
         def timed_chunks() -> Iterator[bytes]:
             nonlocal received_at
-            for data in opened.response.iter_content(chunk_size=None):
+            for data in iter_stream_bytes(opened.response):
                 if data:
                     # 同一网络数据块中的多个事件共享到达时间，首字计时使用实际接收时间。
                     received_at = time.perf_counter()
                     yield data
 
-        try:
-            for event in decode_stream_events(timed_chunks(), opened.stream_format):
-                translated_chunks = translator.translate_stream_event(
-                    model_name,
-                    original_request,
-                    translated_request,
-                    event,
-                    state,
-                )
-                for chunk in translated_chunks:
-                    if chunk.kind == "json" and isinstance(chunk.payload, dict):
-                        self._update_meta_from_payload(meta, chunk.payload)
-                        if self._has_openai_chat_output_delta(chunk.payload):
-                            if first_token_at is None:
-                                first_token_at = received_at
-                            has_model_output = True
-                        error_message = self._extract_error_message(chunk.payload)
-                        if error_message:
-                            stream_error = error_message
-        finally:
-            try:
-                opened.response.close()
-            except Exception:
-                pass
+        for event in decode_stream_events(timed_chunks(), opened.stream_format):
+            translated_chunks = translator.translate_stream_event(
+                model_name,
+                original_request,
+                translated_request,
+                event,
+                state,
+            )
+            for chunk in translated_chunks:
+                if chunk.kind == "json" and isinstance(chunk.payload, dict):
+                    self._update_meta_from_payload(meta, chunk.payload)
+                    if self._has_openai_chat_output_delta(chunk.payload):
+                        if first_token_at is None:
+                            first_token_at = received_at
+                        has_model_output = True
+                    error_message = self._extract_error_message(chunk.payload)
+                    if error_message:
+                        stream_error = error_message
 
         if stream_error:
             return self._build_failure_result(

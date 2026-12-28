@@ -28,6 +28,36 @@ const mapping: ModelMapping = {
 }
 
 describe('模型映射目标', () => {
+  it('各行共享候选模型，其他行已选的模型随编辑即时禁用或释放', async () => {
+    const wrapper = mount(MappingDialog, {
+      props: {
+        mapping: {
+          ...mapping,
+          targets: [
+            { model_id: 'main/a', enabled: true, priority: 1 },
+            { model_id: 'main/b', enabled: true, priority: 2 },
+          ],
+        },
+        models: ['main/a', 'main/b', 'main/c'],
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    const [first, second] = wrapper.findAllComponents(UiCombobox)
+    expect(first!.props('options')).toBe(second!.props('options'))
+    await first!.get('input').trigger('focus')
+    await flushPromises()
+    const disabled = () =>
+      [...document.querySelectorAll('[role="option"][data-disabled]')].map((item) =>
+        item.textContent?.trim(),
+      )
+    expect(disabled()).toEqual(['main/b'])
+    second!.vm.$emit('update:modelValue', 'main/c')
+    await flushPromises()
+    expect(disabled()).toEqual(['main/c'])
+    wrapper.unmount()
+  })
+
   it('旧的不可用目标可替换，未填写的新行不进入保存载荷', async () => {
     const save = vi.spyOn(mappingsApi, 'save').mockResolvedValue(mapping)
     const wrapper = mount(MappingDialog, {

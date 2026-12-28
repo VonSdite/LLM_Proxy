@@ -51,6 +51,7 @@ const validity = reactive<Record<string, boolean>>({})
 const error = ref('')
 const busy = ref(false)
 const selected = ref<string[]>([])
+const selectedKeys = computed(() => new Set(selected.value.map(Number)))
 const testers = new Map<number, InstanceType<typeof TargetTest>>()
 const testing = ref(new Set<number>())
 const testResults = reactive(new Map<number, ModelTestResult>())
@@ -66,7 +67,9 @@ async function testSelected() {
   if (busy.value || bulkTesting.value) return
   const batch = ++testBatch
   const keys = targets.value
-    .filter((target) => selected.value.includes(String(target.key)) && !unavailable(target))
+    .filter(
+      (target) => selectedKeys.value.has(target.key) && target.model_id && !unavailable(target),
+    )
     .map((target) => target.key)
   bulkTesting.value = true
   try {
@@ -120,12 +123,28 @@ async function applyModelText(text: string) {
   errors.value = {}
 }
 function removeSelected() {
-  for (const key of [...selected.value]) remove(Number(key))
+  const keys = selectedKeys.value
+  for (const key of keys) {
+    testResults.delete(key)
+    delete validity[String(key)]
+  }
+  targets.value = targets.value.filter((target) => !keys.has(target.key))
+  selected.value = []
 }
 const signal = useLifetime()
 const options = computed(() => props.models.map((value) => ({ value, label: value })))
+const availableModels = computed(() => new Set(props.models))
+// 各目标共用同一份候选项，只在展开菜单时判断是否被其他行占用。
+const targetCounts = computed(() => {
+  const counts = new Map<string, number>()
+  for (const { model_id } of targets.value) counts.set(model_id, (counts.get(model_id) ?? 0) + 1)
+  return counts
+})
+function usedByOtherTarget(value: string, current: string) {
+  return (targetCounts.value.get(value) ?? 0) > (value === current ? 1 : 0)
+}
 function unavailable(target: MappingTarget) {
-  return !!target.model_id && !props.models.includes(target.model_id)
+  return !!target.model_id && !availableModels.value.has(target.model_id)
 }
 function add() {
   targets.value.push({ key: ++sequence, model_id: '', priority: 1, enabled: true })
@@ -296,9 +315,7 @@ const dirty = useDraftChanges(() => ({
                 busy ||
                 !targets.some(
                   (target) =>
-                    selected.includes(String(target.key)) &&
-                    target.model_id &&
-                    !unavailable(target),
+                    selectedKeys.has(target.key) && target.model_id && !unavailable(target),
                 )
               "
               @click="testSelected"
@@ -335,22 +352,12 @@ const dirty = useDraftChanges(() => ({
         @reorder="reorder"
       >
         <template #header-actions><span class="target-actions-heading">操作</span></template>
-        <template #cell-model="{ row: target }">
-          <UiField
-            :label="`目标 ${targets.indexOf(target) + 1}`"
-            label-hidden
-            :error="errors[String(target.key)]"
-          >
+        <template #cell-model="{ row: target, index }">
+          <UiField :label="`目标 ${index + 1}`" label-hidden :error="errors[String(target.key)]">
             <UiCombobox
               v-model="target.model_id"
-              :options="
-                options.map((option) => ({
-                  ...option,
-                  disabled: targets.some(
-                    (other) => other.key !== target.key && other.model_id === option.value,
-                  ),
-                }))
-              "
+              :options="options"
+              :is-option-disabled="usedByOtherTarget"
               :disabled="busy || testing.has(target.key)"
               placeholder="搜索目标模型"
             />
@@ -363,20 +370,20 @@ const dirty = useDraftChanges(() => ({
             </UiHelpPopover>
           </div>
         </template>
-        <template #cell-priority="{ row: target }">
+        <template #cell-priority="{ row: target, index }">
           <UiNumberInput
             v-model="target.priority"
             :min="0"
             :step="1"
             :disabled="busy || unavailable(target)"
-            :aria-label="`目标 ${targets.indexOf(target) + 1} 优先级`"
+            :aria-label="`目标 ${index + 1} 优先级`"
             @validity-change="validity[String(target.key)] = $event"
           />
         </template>
-        <template #cell-enabled="{ row: target }">
+        <template #cell-enabled="{ row: target, index }">
           <UiSwitch
             v-model="target.enabled"
-            :label="`启用目标 ${targets.indexOf(target) + 1}`"
+            :label="`启用目标 ${index + 1}`"
             :disabled="busy || unavailable(target)"
           />
         </template>

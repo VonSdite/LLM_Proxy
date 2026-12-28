@@ -14,7 +14,7 @@
     "format": "prettier --write . ../extensions --ignore-path ../.prettierignore",
     "build": "npm run typecheck && node scripts/build.mjs",
     "test:unit": "vitest run",
-    "test:e2e": "playwright test --project=chromium",
+    "test:e2e": "playwright test --tsconfig=tsconfig.node.json --project=chromium",
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {

@@ -10,17 +10,22 @@ import json
 import logging
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import gevent
 import yaml
 from gevent.pywsgi import WSGIServer
+from gevent.server import StreamServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.application.application import Application
+from src.config.provider_runtime_factory import ProviderRuntimeFactory
 from src.executors import HttpExecutor
 from src.external import LLMProvider
+from src.services.model_discovery_service import ModelDiscoveryService
+from src.services.provider_model_test_service import ProviderModelTestService
 from src.services.proxy_service import ProxyErrorInfo
 
 
@@ -51,6 +56,51 @@ def error_deadline(root):
                 assert ticks
             finally:
                 timer.kill()
+    finally:
+        server.stop()
+
+
+def control_deadlines(root):
+    """模拟未分块且终止后保持连接的上游，以及只持续发送心跳的成功响应。"""
+
+    def upstream(sock, address):
+        del address
+        with sock, sock.makefile("rb") as source:
+            request_line = source.readline()
+            size = 0
+            while line := source.readline().strip():
+                if line.lower().startswith(b"content-length:"):
+                    size = int(line.partition(b":")[2])
+            source.read(size)
+            try:
+                if request_line.startswith(b"GET /models "):
+                    sock.sendall(b'HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{"data":[{"id":"demo"}]}')
+                    return
+                sock.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                if request_line.startswith(b"POST /done "):
+                    sock.sendall(b'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n')
+                for _ in range(350):
+                    sock.sendall(b": ping\n\n")
+                    gevent.sleep(0.02)
+            except OSError:
+                pass
+
+    server = StreamServer(("127.0.0.1", 0), upstream)
+    server.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    ctx = SimpleNamespace(root_path=root, logger=logging.Logger("test"))
+    service = ProviderModelTestService(ctx, ProviderRuntimeFactory(ctx), SimpleNamespace(log_request=lambda **kw: 1))
+    payload = {"models": ["demo"], "source_format": "openai_chat", "max_retries": 1, "timeout_seconds": 1}
+    try:
+        with gevent.Timeout(4):
+            done = service.test_models({**payload, "api": base + "/done"})["results"][0]
+            assert done["available"], done
+            stalled = service.test_models({**payload, "api": base + "/stalled"})["results"][0]
+            assert not stalled["available"] and "deadline" in stalled["error"], stalled
+            preview = ModelDiscoveryService(ctx).fetch_models_preview(
+                api=base + "/v1/chat/completions", timeout_seconds=1
+            )
+            assert preview["fetched_models"] == ["demo"], preview
     finally:
         server.stop()
 
@@ -133,7 +183,9 @@ def cooling_routes(root):
 if __name__ == "__main__":
     faulthandler.dump_traceback_later(10, exit=True)
     try:
-        {"error_deadline": error_deadline, "cooling_routes": cooling_routes}[sys.argv[1]](Path(sys.argv[2]))
+        {"error_deadline": error_deadline, "cooling_routes": cooling_routes, "control_deadlines": control_deadlines}[
+            sys.argv[1]
+        ](Path(sys.argv[2]))
         print(json.dumps({"case": sys.argv[1], "completed": True}))
     finally:
         faulthandler.cancel_dump_traceback_later()

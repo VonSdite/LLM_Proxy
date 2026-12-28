@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
+from collections import OrderedDict
+from collections.abc import Sequence
 from typing import Any
+from weakref import WeakValueDictionary
 
 from gevent.lock import RLock
 
@@ -15,12 +17,19 @@ from ..repositories import UserRepository
 from ..utils import is_valid_ip, normalize_ip
 from ..utils.local_time import normalize_local_datetime_text
 from .model_catalog_service import ModelCatalogService
+from .model_permissions import (
+    accessible_models,
+    dedupe_models,
+    deserialize_model_permissions,
+    populate_model_permissions,
+)
 
 
 class UserService:
     """封装用户管理业务逻辑。"""
 
     MODEL_PERMISSIONS_ALL = UserRepository.MODEL_PERMISSIONS_ALL
+    IP_CACHE_SIZE = 4096
 
     def __init__(
         self,
@@ -31,26 +40,27 @@ class UserService:
         self._logger = ctx.logger
         self._model_catalog_service = model_catalog_service or ModelCatalogService(ctx)
         self._repository = repository
-        self._cache_lock = RLock()
-        self._user_by_ip_cache: dict[str, dict[str, Any] | None] = {}
+        self._cache_locks: WeakValueDictionary[str, RLock] = WeakValueDictionary()
+        self._user_by_ip_cache: OrderedDict[str, dict[str, Any] | None] = OrderedDict()
 
-    def _get_cached_user_by_ip(self, ip_address: str) -> tuple[bool, dict[str, Any] | None]:
-        """读取 IP 缓存，返回是否命中与缓存值。"""
-        with self._cache_lock:
-            if ip_address not in self._user_by_ip_cache:
-                return False, None
-            return True, self._user_by_ip_cache[ip_address]
-
-    def _set_cached_user_by_ip(self, ip_address: str, user: dict[str, Any] | None) -> None:
-        """写入 IP 对应缓存。"""
-        with self._cache_lock:
-            self._user_by_ip_cache[ip_address] = user
+    def _lookup_ip(self, ip_address: str) -> dict[str, Any] | None:
+        """命中时直接读取，未命中时只合并相同 IP 的查询，空结果也受容量限制。"""
+        cache = self._user_by_ip_cache
+        if ip_address in cache:
+            cache.move_to_end(ip_address)
+            return cache[ip_address]
+        with self._cache_locks.setdefault(ip_address, RLock()):
+            if ip_address not in cache:
+                cache[ip_address] = self._repository.get_by_ip(ip_address)
+                if len(cache) > self.IP_CACHE_SIZE:
+                    cache.popitem(last=False)
+            return cache[ip_address]
 
     def _invalidate_ip_cache(self, *ip_addresses: str | None) -> None:
         """按 IP 失效缓存。"""
-        with self._cache_lock:
-            for ip_address in ip_addresses:
-                if ip_address:
+        for ip_address in ip_addresses:
+            if ip_address:
+                with self._cache_locks.setdefault(ip_address, RLock()):
                     self._user_by_ip_cache.pop(ip_address, None)
 
     @staticmethod
@@ -64,43 +74,9 @@ class UserService:
         normalized["updated_at"] = normalize_local_datetime_text(normalized.get("updated_at"))
         return normalized
 
-    @staticmethod
-    def _dedupe_models(model_names: Iterable[Any]) -> list[str]:
-        seen_models: set[str] = set()
-        normalized_models: list[str] = []
-        for item in model_names:
-            model_name = str(item or "").strip()
-            if not model_name or model_name in seen_models:
-                continue
-            seen_models.add(model_name)
-            normalized_models.append(model_name)
-        return normalized_models
-
     def _get_available_model_names(self) -> tuple[str, ...]:
         """读取模型权限可选目录，包含 Provider 与 OAuth 模型。"""
         return self._model_catalog_service.list_permission_model_names()
-
-    @classmethod
-    def _deserialize_model_permissions(cls, raw_value: Any) -> tuple[str, ...] | None:
-        """反序列化模型权限；返回 None 表示通配全模型。"""
-        normalized_text = str(raw_value or "").strip()
-        if not normalized_text or normalized_text == cls.MODEL_PERMISSIONS_ALL:
-            return None
-
-        try:
-            payload = json.loads(normalized_text)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            payload = normalized_text.replace(",", "\n").splitlines()
-
-        if isinstance(payload, str):
-            payload = [payload]
-        if not isinstance(payload, list):
-            return ()
-
-        normalized_models = cls._dedupe_models(payload)
-        if cls.MODEL_PERMISSIONS_ALL in normalized_models:
-            return None
-        return tuple(normalized_models)
 
     def _serialize_model_permissions(self, value: Any, *, validate_models: bool = True) -> str:
         """标准化模型权限存储格式。"""
@@ -121,7 +97,7 @@ class UserService:
         else:
             raise ValueError('model_permissions must be "*" or a list of model names')
 
-        normalized_models = self._dedupe_models(raw_items)
+        normalized_models = dedupe_models(raw_items)
         if self.MODEL_PERMISSIONS_ALL in normalized_models:
             return self.MODEL_PERMISSIONS_ALL
 
@@ -144,27 +120,8 @@ class UserService:
         if not normalized:
             return normalized
 
-        resolved_available_models = tuple(
-            self._get_available_model_names() if available_models is None else available_models
-        )
-        available_model_set = set(resolved_available_models)
-        parsed_permissions = self._deserialize_model_permissions(normalized.get("model_permissions"))
-
-        if parsed_permissions is None:
-            normalized["model_permissions"] = self.MODEL_PERMISSIONS_ALL
-            normalized["model_permissions_mode"] = "all"
-            normalized["allowed_models_count"] = len(resolved_available_models)
-        else:
-            filtered_permissions = [
-                model_name
-                for model_name in parsed_permissions
-                if not available_model_set or model_name in available_model_set
-            ]
-            normalized["model_permissions"] = filtered_permissions
-            normalized["model_permissions_mode"] = "selected"
-            normalized["allowed_models_count"] = len(filtered_permissions)
-
-        normalized["available_models_count"] = len(resolved_available_models)
+        catalog = self._get_available_model_names() if available_models is None else available_models
+        populate_model_permissions(normalized, catalog)
         return normalized
 
     def get_available_models(self) -> list[str]:
@@ -382,7 +339,7 @@ class UserService:
 
         exported_users = []
         for user in users:
-            parsed_permissions = self._deserialize_model_permissions(user.get("model_permissions"))
+            parsed_permissions = deserialize_model_permissions(user.get("model_permissions"))
             ip_address = str(user.get("ip_address") or "").strip()
             exported_users.append(
                 {
@@ -525,17 +482,14 @@ class UserService:
             if not ip_address:
                 return None
 
-            with self._cache_lock:
-                hit, cached_user = self._get_cached_user_by_ip(ip_address)
-                if not hit:
-                    cached_user = self._repository.get_by_ip(ip_address)
-                    self._set_cached_user_by_ip(ip_address, cached_user)
-
+            cached_user = self._lookup_ip(ip_address)
             if not cached_user:
                 return None
             if require_whitelist_access and not bool(cached_user.get("whitelist_access_enabled")):
                 return None
-            return self._decorate_user(cached_user)
+            user = dict(cached_user)
+            populate_model_permissions(user)
+            return user
         except Exception as exc:
             self._logger.error(f"Failed to get user by IP: {exc}")
             return None
@@ -549,26 +503,8 @@ class UserService:
         if not user:
             return []
 
-        resolved_available_models = list(
-            self._get_available_model_names() if available_models is None else available_models
-        )
-        permissions = user.get("model_permissions")
-        if permissions == self.MODEL_PERMISSIONS_ALL or user.get("model_permissions_mode") == "all":
-            return resolved_available_models
-
-        if isinstance(permissions, list):
-            explicit_models = self._dedupe_models(permissions)
-        else:
-            parsed_permissions = self._deserialize_model_permissions(permissions)
-            if parsed_permissions is None:
-                return resolved_available_models
-            explicit_models = list(parsed_permissions)
-
-        if not resolved_available_models:
-            return explicit_models
-
-        available_model_set = set(resolved_available_models)
-        return [model_name for model_name in explicit_models if model_name in available_model_set]
+        catalog = self._get_available_model_names() if available_models is None else available_models
+        return accessible_models(user, catalog)
 
     def can_user_access_model(
         self,
@@ -598,7 +534,7 @@ class UserService:
             updated_count = 0
             for user in self._repository.list_all():
                 current_raw = str(user.get("model_permissions") or "").strip() or self.MODEL_PERMISSIONS_ALL
-                parsed_permissions = self._deserialize_model_permissions(current_raw)
+                parsed_permissions = deserialize_model_permissions(current_raw)
                 if parsed_permissions is None:
                     expected_raw = self.MODEL_PERMISSIONS_ALL
                 else:

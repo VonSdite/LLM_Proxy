@@ -8,18 +8,24 @@ import hashlib
 import json
 import math
 import secrets
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from typing import Any
+from weakref import WeakValueDictionary
 
 from gevent.lock import RLock
 
 from ..application.app_context import AppContext
 from ..proxy_core.limits import protect_proxy_cleanup
 from ..repositories import ApiKeyRepository
-from ..utils.concurrency import synchronized
 from ..utils.local_time import normalize_local_datetime_text, now_local_datetime
 from .model_catalog_service import ModelCatalogService
+from .model_permissions import (
+    accessible_models,
+    dedupe_models,
+    deserialize_model_permissions,
+    populate_model_permissions,
+)
 
 
 class ApiKeyRequestError(Exception):
@@ -54,7 +60,7 @@ class ApiKeyService:
         self._logger = ctx.logger
         self._model_catalog_service = model_catalog_service or ModelCatalogService(ctx)
         self._repository = repository
-        self._request_lock = RLock()
+        self._request_locks: WeakValueDictionary[int, RLock] = WeakValueDictionary()
         self._inflight_counts: dict[int, int] = {}
 
     @classmethod
@@ -74,29 +80,28 @@ class ApiKeyService:
             result[field] = int(text)
         return result
 
-    @synchronized("_request_lock")
     def acquire_request(self, api_key: dict[str, Any]) -> Callable[[], None]:
         """一次客户端请求占用一个并发槽；失败和重试均不回退已准入计数。"""
         key_id = int(api_key["id"])
-        current = self._repository.get_by_id(key_id)
-        if current is None or not current["enabled"]:
-            raise ApiKeyRequestError("api_key_invalid")
-        inflight = self._inflight_counts.get(key_id, 0)
-        if current["max_concurrency"] is not None and inflight >= current["max_concurrency"]:
-            raise ApiKeyRequestError("api_key_concurrency_limit_exceeded")
-        now = now_local_datetime()
-        error = self._repository.reserve_request(key_id, now)
-        if error:
-            reset = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
-            if error == "api_key_day_limit_exceeded":
-                reset = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-            raise ApiKeyRequestError(error, math.ceil((reset - now).total_seconds()))
-        self._inflight_counts[key_id] = inflight + 1
+        # 同一 Key 的准入与归还互斥，其他 Key 的归还不等待本次 SQLite 写入。
+        lock = self._request_locks.setdefault(key_id, RLock())
+        with lock:
+            inflight = self._inflight_counts.get(key_id, 0)
+            now = now_local_datetime()
+            error = self._repository.reserve_request(key_id, now, inflight=inflight)
+            if error:
+                if error not in {"api_key_minute_limit_exceeded", "api_key_day_limit_exceeded"}:
+                    raise ApiKeyRequestError(error)
+                reset = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+                if error == "api_key_day_limit_exceeded":
+                    reset = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+                raise ApiKeyRequestError(error, math.ceil((reset - now).total_seconds()))
+            self._inflight_counts[key_id] = inflight + 1
         released = False
 
         def release() -> None:
             nonlocal released
-            with protect_proxy_cleanup(), self._request_lock:
+            with protect_proxy_cleanup(), lock:
                 if released:
                     return
                 released = True
@@ -120,43 +125,9 @@ class ApiKeyService:
         normalized["last_used_at"] = normalize_local_datetime_text(normalized.get("last_used_at"))
         return normalized
 
-    @staticmethod
-    def _dedupe_models(model_names: Iterable[Any]) -> list[str]:
-        seen_models: set[str] = set()
-        normalized_models: list[str] = []
-        for item in model_names:
-            model_name = str(item or "").strip()
-            if not model_name or model_name in seen_models:
-                continue
-            seen_models.add(model_name)
-            normalized_models.append(model_name)
-        return normalized_models
-
     def _get_available_model_names(self) -> tuple[str, ...]:
         """读取模型权限可选目录，包含 Provider 与 OAuth 模型。"""
         return self._model_catalog_service.list_permission_model_names()
-
-    @classmethod
-    def _deserialize_model_permissions(cls, raw_value: Any) -> tuple[str, ...] | None:
-        """反序列化模型权限；返回 None 表示通配全模型。"""
-        normalized_text = str(raw_value or "").strip()
-        if not normalized_text or normalized_text == cls.MODEL_PERMISSIONS_ALL:
-            return None
-
-        try:
-            payload = json.loads(normalized_text)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            payload = normalized_text.replace(",", "\n").splitlines()
-
-        if isinstance(payload, str):
-            payload = [payload]
-        if not isinstance(payload, list):
-            return ()
-
-        normalized_models = cls._dedupe_models(payload)
-        if cls.MODEL_PERMISSIONS_ALL in normalized_models:
-            return None
-        return tuple(normalized_models)
 
     def _serialize_model_permissions(self, value: Any) -> str:
         """标准化模型权限存储格式。"""
@@ -170,7 +141,7 @@ class ApiKeyService:
         else:
             raise ValueError('model_permissions must be "*" or a list of model names')
 
-        normalized_models = self._dedupe_models(raw_items)
+        normalized_models = dedupe_models(raw_items)
         if self.MODEL_PERMISSIONS_ALL in normalized_models:
             return self.MODEL_PERMISSIONS_ALL
 
@@ -192,27 +163,8 @@ class ApiKeyService:
         if not normalized:
             return normalized
 
-        resolved_available_models = tuple(
-            self._get_available_model_names() if available_models is None else available_models
-        )
-        available_model_set = set(resolved_available_models)
-        parsed_permissions = self._deserialize_model_permissions(normalized.get("model_permissions"))
-
-        if parsed_permissions is None:
-            normalized["model_permissions"] = self.MODEL_PERMISSIONS_ALL
-            normalized["model_permissions_mode"] = "all"
-            normalized["allowed_models_count"] = len(resolved_available_models)
-        else:
-            filtered_permissions = [
-                model_name
-                for model_name in parsed_permissions
-                if not available_model_set or model_name in available_model_set
-            ]
-            normalized["model_permissions"] = filtered_permissions
-            normalized["model_permissions_mode"] = "selected"
-            normalized["allowed_models_count"] = len(filtered_permissions)
-
-        normalized["available_models_count"] = len(resolved_available_models)
+        catalog = self._get_available_model_names() if available_models is None else available_models
+        populate_model_permissions(normalized, catalog)
         normalized["enabled"] = bool(normalized.get("enabled"))
         normalized["token_limit_k"] = self._normalize_token_limit_k(
             normalized.get("token_limit_k"),
@@ -332,10 +284,10 @@ class ApiKeyService:
             return None
         if not api_key or not bool(api_key.get("enabled")):
             return None
-        decorated = self._decorate_api_key(api_key)
-        if decorated is not None:
-            decorated.pop("api_key", None)
-        return decorated
+        authenticated = dict(api_key)
+        authenticated.pop("api_key", None)
+        populate_model_permissions(authenticated)
+        return authenticated
 
     @staticmethod
     def extract_api_key_from_headers(headers: Any) -> str:
@@ -495,26 +447,8 @@ class ApiKeyService:
         if not api_key:
             return []
 
-        resolved_available_models = list(
-            self._get_available_model_names() if available_models is None else available_models
-        )
-        permissions = api_key.get("model_permissions")
-        if permissions == self.MODEL_PERMISSIONS_ALL or api_key.get("model_permissions_mode") == "all":
-            return resolved_available_models
-
-        if isinstance(permissions, list):
-            explicit_models = self._dedupe_models(permissions)
-        else:
-            parsed_permissions = self._deserialize_model_permissions(permissions)
-            if parsed_permissions is None:
-                return resolved_available_models
-            explicit_models = list(parsed_permissions)
-
-        if not resolved_available_models:
-            return explicit_models
-
-        available_model_set = set(resolved_available_models)
-        return [model_name for model_name in explicit_models if model_name in available_model_set]
+        catalog = self._get_available_model_names() if available_models is None else available_models
+        return accessible_models(api_key, catalog)
 
     def can_api_key_access_model(
         self,
@@ -553,7 +487,7 @@ class ApiKeyService:
             updated_count = 0
             for api_key in self._repository.list_all():
                 current_raw = str(api_key.get("model_permissions") or "").strip() or self.MODEL_PERMISSIONS_ALL
-                parsed_permissions = self._deserialize_model_permissions(current_raw)
+                parsed_permissions = deserialize_model_permissions(current_raw)
                 if parsed_permissions is None:
                     expected_raw = self.MODEL_PERMISSIONS_ALL
                 else:

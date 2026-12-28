@@ -224,7 +224,6 @@ def translate_openai_chat_stream_payload_to_claude(
             outputs.extend(_finalize_text_block(state))
             outputs.extend(_ensure_reasoning_open(state))
             reasoning_state = state["reasoning"]
-            reasoning_state["text"] += reasoning_content
             outputs.append(
                 _emit_event(
                     "content_block_delta",
@@ -244,7 +243,6 @@ def translate_openai_chat_stream_payload_to_claude(
             outputs.extend(_finalize_reasoning_block(state))
             outputs.extend(_ensure_text_open(state))
             text_state = state["text"]
-            text_state["text"] += content
             outputs.append(
                 _emit_event(
                     "content_block_delta",
@@ -276,7 +274,6 @@ def translate_openai_chat_stream_payload_to_claude(
                 outputs.extend(open_events)
                 arguments_delta = function.get("arguments")
                 if isinstance(arguments_delta, str) and arguments_delta:
-                    tool_state["arguments"] += arguments_delta
                     outputs.append(
                         _emit_event(
                             "content_block_delta",
@@ -549,8 +546,8 @@ def _ensure_message_started(
             "model": response_model,
             "created": int(state.get("created") or time.time()),
             "next_block_index": int(state.get("next_block_index") or 0),
-            "text": state.get("text") or {"opened": False, "closed": False, "block_index": None, "text": ""},
-            "reasoning": state.get("reasoning") or {"opened": False, "closed": False, "block_index": None, "text": ""},
+            "text": state.get("text") or {"opened": False, "closed": False, "block_index": None},
+            "reasoning": state.get("reasoning") or {"opened": False, "closed": False, "block_index": None},
             "tool_blocks": state.get("tool_blocks") or {},
             "usage": state.get("usage") or {},
             "saw_tool_call": bool(state.get("saw_tool_call")),
@@ -577,7 +574,7 @@ def _ensure_message_started(
 
 
 def _ensure_text_open(state: dict[str, Any]) -> list[DownstreamChunk]:
-    text_state = state.setdefault("text", {"opened": False, "closed": False, "block_index": None, "text": ""})
+    text_state = state.setdefault("text", {"opened": False, "closed": False, "block_index": None})
     if text_state.get("opened"):
         return []
 
@@ -597,7 +594,7 @@ def _ensure_text_open(state: dict[str, Any]) -> list[DownstreamChunk]:
 
 
 def _ensure_reasoning_open(state: dict[str, Any]) -> list[DownstreamChunk]:
-    reasoning_state = state.setdefault("reasoning", {"opened": False, "closed": False, "block_index": None, "text": ""})
+    reasoning_state = state.setdefault("reasoning", {"opened": False, "closed": False, "block_index": None})
     if reasoning_state.get("opened"):
         return []
 
@@ -633,7 +630,6 @@ def _ensure_tool_open(
             "block_index": block_index,
             "id": tool_call_id or f"toolu_{tool_index}",
             "name": tool_name,
-            "arguments": "",
         }
         tool_blocks[tool_index] = tool_state
 

@@ -252,6 +252,111 @@ class StreamDecoderTests(unittest.TestCase):
 
 
 class TranslatorTests(unittest.TestCase):
+    def test_sparse_stream_indices_merge_only_observed_blocks_in_index_order(self):
+        chat = []
+        responses = []
+        for index, value in [(51, "b"), (0, "a"), (51, "c")]:
+            call = {"index": index, "function": {"arguments": value}}
+            chat.append(StreamEvent(kind="json", payload={"choices": [{"delta": {"tool_calls": [call]}}]}))
+            for item_id, kind in [("m", "output_text"), ("r", "reasoning_summary_text")]:
+                responses.append(
+                    StreamEvent(
+                        kind="json",
+                        payload={
+                            "type": f"response.{kind}.delta",
+                            "item_id": item_id,
+                            "content_index": index,
+                            "summary_index": index,
+                            "delta": value,
+                        },
+                    )
+                )
+        chat.append(StreamEvent(kind="done", payload="[DONE]"))
+        responses.append(StreamEvent(kind="json", payload={"type": "response.completed", "response": {"output": []}}))
+        result = aggregate_stream_to_native_response(source_format="openai_chat", model_name="mock", events=chat)
+        calls = result["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(["a", "bc"], [item["function"]["arguments"] for item in calls])
+        result = aggregate_stream_to_native_response(
+            source_format="openai_responses", model_name="mock", events=responses
+        )
+        message, reasoning = result["output"]
+        self.assertEqual(["a", "bc"], [item["text"] for item in message["content"]])
+        self.assertEqual(["a", "bc"], [item["text"] for item in reasoning["summary"]])
+
+    def test_fragmented_chat_fields_return_plain_strings_and_preserve_interleaved_choices(self):
+        fragments = ["你好", "🌙", "abc", ""] * 100
+
+        def events():
+            for text in fragments:
+                delta = {
+                    "content": text,
+                    "refusal": text,
+                    "reasoning_content": text,
+                    "audio": {"transcript": text, "data": "a"},
+                    "function_call": {"arguments": text},
+                    "tool_calls": [{"index": 0, "function": {"arguments": text}}],
+                }
+                yield StreamEvent(
+                    kind="json",
+                    payload={
+                        "choices": [
+                            {"index": 1, "delta": {"content": "-"}},
+                            {"index": 0, "delta": delta},
+                        ]
+                    },
+                )
+            yield StreamEvent(kind="done", payload="[DONE]")
+
+        result = aggregate_stream_to_native_response(source_format="openai_chat", model_name="mock", events=events())
+        first, second = json.loads(json.dumps(result))["choices"]
+        message = first["message"]
+        expected = "".join(fragments)
+        for key in ("content", "refusal", "reasoning_content"):
+            self.assertEqual(expected, message[key])
+        self.assertEqual(expected, message["audio"]["transcript"])
+        self.assertEqual("a" * len(fragments), message["audio"]["data"])
+        self.assertEqual(expected, message["function_call"]["arguments"])
+        self.assertEqual(expected, message["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual("-" * len(fragments), second["message"]["content"])
+
+    def test_responses_terminal_event_merges_fragmented_text_and_tool_fields(self):
+        items = [
+            ("output_text", "msg", 0),
+            ("reasoning_summary_text", "reason", 1),
+            ("function_call_arguments", "fun", 2),
+            ("custom_tool_call_input", "custom", 3),
+        ]
+        events = [
+            StreamEvent(
+                kind="json",
+                payload={
+                    "type": f"response.{kind}.delta",
+                    "item_id": item_id,
+                    "output_index": index,
+                    "delta": delta,
+                },
+            )
+            for delta in ("a", "bc", "中文")
+            for kind, item_id, index in items
+        ]
+        events.append(
+            StreamEvent(
+                kind="json",
+                payload={
+                    "type": "response.completed",
+                    "response": {
+                        "output": [{"type": "message", "id": "msg", "content": [{"type": "output_text", "text": "a"}]}]
+                    },
+                },
+            )
+        )
+        result = aggregate_stream_to_native_response(source_format="openai_responses", model_name="mock", events=events)
+        message, reasoning, tool, custom = json.loads(json.dumps(result))["output"]
+        self.assertEqual("abc中文", message["content"][0]["text"])
+        self.assertEqual("abc中文", reasoning["summary"][0]["text"])
+        self.assertEqual("abc中文", tool["arguments"])
+        self.assertEqual("abc中文", custom["input"])
+
     def test_stream_aggregation_error_status_inference_covers_auth_and_quota_errors(self) -> None:
         cases = [
             ("rate_limit_error", "rate_limit_exceeded", 429),

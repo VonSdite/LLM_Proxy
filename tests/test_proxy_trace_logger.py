@@ -4,10 +4,11 @@ import copy
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.services.proxy_service import ProxyService
 from src.services.proxy_trace_logger import ProxyTraceLogger
 
 
@@ -113,6 +114,19 @@ class ProxyTraceLoggerTests(unittest.TestCase):
         )
         self.config_manager.get.assert_not_called()
         self.logger.info.assert_not_called()
+
+    def test_trace_bounds_only_the_debug_copy_and_marks_overflow_once(self):
+        trace = bytearray()
+        chunks = [b"123", b"456", b"789", b"data: [DONE]\n\n"]
+        with patch("src.services.proxy_service.MAX_STREAM_TRACE_BYTES", 6):
+            forwarded = ProxyService._iter_stream_chunks_with_trace(iter(chunks), trace)
+            self.assertEqual([b"123", b"456"], [next(forwarded), next(forwarded)])
+            self.assertEqual(b"123456", trace)
+            self.assertEqual(chunks[2:], list(forwarded))
+            self.assertEqual(b"123456\n[Stream trace truncated]", trace)
+            trace.clear()
+            ProxyService._extend_trace_buffer(trace, b"123456789")
+            self.assertEqual(b"123456\n[Stream trace truncated]", trace)
 
 
 if __name__ == "__main__":

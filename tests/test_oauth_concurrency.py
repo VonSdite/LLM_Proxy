@@ -1,4 +1,4 @@
-"""在已打 gevent 补丁的独立进程中验证 OAuth 并发。"""
+"""在独立进程中验证 OAuth 并发，锁回归时由进程超时结束测试。"""
 
 import json
 import os
@@ -35,6 +35,9 @@ class OAuthConcurrencyTests(unittest.TestCase):
 
     def test_concurrent_requests_prepare_same_account_once(self):
         self.run_scenario("single_preparation")
+
+    def test_account_lock_yields_even_when_threading_is_not_monkey_patched(self):
+        self.run_scenario("unpatched_preparation")
 
 
 if __name__ == "__main__":

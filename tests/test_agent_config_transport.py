@@ -17,8 +17,9 @@ import threading
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import gevent
 import paramiko
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -483,6 +484,23 @@ class AgentConfigTransportTests(unittest.TestCase):
 
 
 class PatchedAgentConfigRuntimeTests(unittest.TestCase):
+    def test_unresponsive_sftp_initialization_closes_ssh_connection(self):
+        client = Mock()
+        stream = Mock()
+        client.get_transport.return_value.get_remote_server_key.return_value.asbytes.return_value = b"example"
+        client.open_sftp.side_effect = lambda: gevent.sleep(2)
+        machine = {"host": "example.com", "port": "22", "user": "demo", "proxy": {"mode": "direct"}}
+        with (
+            patch("src.external.agent_config_transport.CONNECT_TIMEOUT", 0.05),
+            patch("src.external.agent_config_transport.proxy_socket", return_value=stream),
+            patch("paramiko.SSHClient", return_value=client),
+            gevent.Timeout(1),
+            self.assertRaises(TimeoutError),
+        ):
+            connect_ssh(machine)
+        client.close.assert_called_once_with()
+        stream.close.assert_called_once_with()
+
     def test_actual_application_keeps_ssh_session_across_requests(self):
         scenario = Path(__file__).with_name("agent_config_ssh_scenario.py")
         result = subprocess.run(

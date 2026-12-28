@@ -16,6 +16,7 @@ from gevent.lock import RLock
 from ..application.app_context import AppContext, Logger
 from ..hooks import HookErrorType
 from ..repositories import AuthGroupRepository
+from ..repositories.auth_group_repository import AuthGroupSnapshot
 from ..utils.concurrency import synchronized
 from ..utils.local_time import format_local_datetime, now_local_datetime, parse_local_datetime
 from .provider_config import (
@@ -100,13 +101,17 @@ class AuthGroupManager:
             )
 
         now = now_local_datetime()
-        runtime_states = self._repository.list_group_runtime_states(group.name)
-        usage_by_entry = self._repository.list_current_usage(group.name, (entry.id for entry in group.entries), now)
+        check_usage = any(
+            entry.request_quota_per_minute is not None or entry.request_quota_per_day is not None
+            for entry in group.entries
+        )
+        snapshot = self._repository.group_snapshots([group.name], now if check_usage else None)[group.name]
+        runtime_states = snapshot.states
 
         candidates: list[tuple[int, AuthEntrySchema]] = []
         for index, entry in enumerate(group.entries):
-            runtime_state = runtime_states.get(entry.id) or self._default_runtime_state(group.name, entry.id)
-            usage = usage_by_entry.get(entry.id) or {}
+            runtime_state = runtime_states.get(entry.id, {})
+            usage = snapshot.usage.get(entry.id) or {}
             if not self._is_entry_available(group, entry, runtime_state, usage, now):
                 continue
             candidates.append((index, entry))
@@ -267,7 +272,21 @@ class AuthGroupManager:
 
     @synchronized("_state_lock")
     def list_auth_group_summaries(self) -> list[dict[str, Any]]:
-        return [self._build_group_summary(group) for group in self.list_explicit_auth_groups()]
+        groups = self.list_explicit_auth_groups()
+        if not groups:
+            return []
+        now = now_local_datetime()
+        snapshots = self._repository.group_snapshots((group.name for group in groups), now)
+        return [
+            {
+                "name": group.name,
+                "strategy": group.strategy,
+                "cooldown_seconds_on_429": group.cooldown_seconds_on_429,
+                "entries": [entry.to_mapping() for entry in group.entries],
+                "summary": self._summarize_entries(self._runtime_entries(group, snapshots[group.name], now)),
+            }
+            for group in groups
+        ]
 
     @synchronized("_state_lock")
     def get_auth_group_runtime(self, auth_group_name: str) -> dict[str, Any]:
@@ -276,18 +295,8 @@ class AuthGroupManager:
             raise ValueError(f"Auth group not found: {auth_group_name}")
 
         now = now_local_datetime()
-        runtime_states = self._repository.list_group_runtime_states(group.name)
-        usage_by_entry = self._repository.list_current_usage(group.name, (entry.id for entry in group.entries), now)
-        entries = [
-            self._build_entry_runtime_view(
-                group,
-                entry,
-                runtime_states.get(entry.id) or self._default_runtime_state(group.name, entry.id),
-                usage_by_entry.get(entry.id) or {},
-                now,
-            )
-            for entry in group.entries
-        ]
+        snapshot = self._repository.group_snapshots([group.name], now)[group.name]
+        entries = self._runtime_entries(group, snapshot, now)
         return {
             "name": group.name,
             "strategy": group.strategy,
@@ -351,15 +360,15 @@ class AuthGroupManager:
     def list_explicit_auth_groups(self) -> tuple[AuthGroupSchema, ...]:
         return tuple(self._groups_by_name[name] for name in sorted(self._groups_by_name))
 
-    def _build_group_summary(self, group: AuthGroupSchema) -> dict[str, Any]:
-        runtime = self.get_auth_group_runtime(group.name)
-        return {
-            "name": group.name,
-            "strategy": group.strategy,
-            "cooldown_seconds_on_429": group.cooldown_seconds_on_429,
-            "entries": [entry.to_mapping() for entry in group.entries],
-            "summary": runtime["summary"],
-        }
+    def _runtime_entries(
+        self, group: AuthGroupSchema, snapshot: AuthGroupSnapshot, now: datetime
+    ) -> list[dict[str, Any]]:
+        return [
+            self._build_entry_runtime_view(
+                group, entry, snapshot.states.get(entry.id, {}), snapshot.usage.get(entry.id, {}), now
+            )
+            for entry in group.entries
+        ]
 
     def _build_entry_runtime_view(
         self,
@@ -559,20 +568,6 @@ class AuthGroupManager:
             self._rotation_cursor_by_group[group.name] = selected_index
             return
         self._rotation_cursor_by_group[group.name] = (selected_index + 1) % max(len(group.entries), 1)
-
-    @staticmethod
-    def _default_runtime_state(auth_group_name: str, entry_id: str) -> dict[str, Any]:
-        return {
-            "auth_group_name": auth_group_name,
-            "entry_id": entry_id,
-            "disabled": False,
-            "disabled_reason": None,
-            "cooldown_until": None,
-            "last_status_code": None,
-            "last_error_type": None,
-            "last_error_message": None,
-            "updated_at": None,
-        }
 
     @staticmethod
     def _find_entry(group: AuthGroupSchema, entry_id: str) -> AuthEntrySchema | None:

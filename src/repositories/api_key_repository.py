@@ -416,19 +416,21 @@ class ApiKeyRepository:
             return cursor.rowcount > 0
 
     @database_operation(write=True)
-    def reserve_request(self, key_id: int, now: datetime) -> str | None:
-        """原子检查自然分钟、自然日配额并记录一次已准入请求；只保留当前周期。"""
+    def reserve_request(self, key_id: int, now: datetime, *, inflight: int = 0) -> str | None:
+        """在同一事务内按当前配置检查并发、分钟和每日限额并记录准入。"""
         minute = now.strftime("%Y-%m-%d %H:%M")
         day = now.strftime("%Y-%m-%d")
         with self._get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT enabled, request_quota_per_minute, request_quota_per_day, "
+                "SELECT enabled, max_concurrency, request_quota_per_minute, request_quota_per_day, "
                 "request_minute, minute_request_count, request_day, day_request_count FROM api_keys WHERE id = ?",
                 (key_id,),
             ).fetchone()
             if row is None or not row["enabled"]:
                 return "api_key_invalid"
+            if row["max_concurrency"] is not None and inflight >= row["max_concurrency"]:
+                return "api_key_concurrency_limit_exceeded"
             minute_count = row["minute_request_count"] if row["request_minute"] == minute else 0
             day_count = row["day_request_count"] if row["request_day"] == day else 0
             if row["request_quota_per_minute"] is not None and minute_count >= row["request_quota_per_minute"]:

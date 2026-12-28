@@ -14,6 +14,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import gevent
+from gevent.event import Event
+from gevent.monkey import get_original
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.external.agent_config_transport import AgentConfigError
@@ -1300,6 +1304,61 @@ class AgentConfigServiceTests(AgentConfigFixture):
         self.addCleanup(restarted.close)
         self.assertEqual("test", restarted.list_machines(self.owner)[1]["name"])
         self.assertEqual("", restarted.list_machines(self.owner)[1]["password"])
+
+    def test_slow_ssh_handshake_allows_local_operations_and_discards_stale_connections(self):
+        owner = self.owner
+        payload = {"host": "server.test", "user": "user"}
+        machine_id = self.service.save_machine(owner, payload)["id"]
+        for action in ("disconnect", "edit", "delete"):
+            started, resume = Event(), Event()
+            files = Mock()
+
+            def delayed(*args):
+                started.set()
+                resume.wait(timeout=3)
+                return files, "test-fingerprint"
+
+            def connect():
+                try:
+                    self.service.connect(owner, machine_id, {})
+                except AgentConfigError as exc:
+                    return exc.code
+
+            with self.subTest(action=action), patch("src.services.agent_config_service.connect_ssh", delayed):
+                job = gevent.spawn(connect)
+                self.assertTrue(started.wait(timeout=1))
+                try:
+                    with gevent.Timeout(1):
+                        self.assertIn("files", self.snapshot())
+                        if action == "disconnect":
+                            self.service.disconnect(owner, machine_id)
+                        elif action == "edit":
+                            self.service.save_machine(owner, {**payload, "user": "updated"}, machine_id)
+                        else:
+                            self.service.remove_machine(owner, machine_id)
+                finally:
+                    resume.set()
+                    job.join(timeout=2)
+                self.assertEqual("disconnected", job.get(timeout=1))
+                self.assertNotIn((owner, machine_id), self.service.sessions)
+                files.close.assert_called_once_with()
+
+    def test_config_parsing_runs_in_worker_and_paths_are_resolved_once_per_snapshot(self):
+        original = self.service.extensions.parse
+        caller = get_original("_thread", "get_ident")()
+        workers = []
+
+        def tracked(*args):
+            workers.append(get_original("_thread", "get_ident")())
+            return original(*args)
+
+        with (
+            patch.object(self.service.extensions, "parse", tracked),
+            patch.object(self.service.local, "resolve", wraps=self.service.local.resolve) as resolve,
+        ):
+            self.snapshot()
+        self.assertTrue(workers and caller not in workers)
+        self.assertEqual(len(set(call.args[0] for call in resolve.call_args_list)), resolve.call_count)
 
     def test_machine_proxy_credentials_can_be_explicitly_cleared(self):
         payload = {

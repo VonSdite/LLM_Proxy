@@ -10,7 +10,6 @@ import json
 import math
 import re
 import secrets
-import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -18,10 +17,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, urlencode, urlparse
+from weakref import WeakValueDictionary
 
 import requests
 from gevent import Timeout
 from gevent.lock import RLock
+from gevent.pool import Group
 
 from ..application.app_context import AppContext
 from ..config.openai_model_catalog import (
@@ -32,6 +33,7 @@ from ..config.openai_model_catalog import (
 )
 from ..utils.app_version import get_app_version
 from ..utils.blocking_io import blocking_io, run_blocking
+from ..utils.concurrency import CooperativeLock
 from ..utils.local_time import format_local_datetime
 from ..utils.net import (
     PROXY_MODE_CUSTOM,
@@ -129,16 +131,16 @@ class CodexOAuthService:
         self._sessions: dict[str, _CodexOAuthSession] = {}
         self._quota_cooldowns: dict[str, float] = {}
         self._quota_versions: dict[str, int] = {}
-        self._quota_refresh_locks: dict[str, threading.Lock] = {}
-        self._quota_refresh_lock_guard = threading.RLock()
-        self._token_refresh_locks: dict[str, threading.Lock] = {}
-        self._token_refresh_lock_guard = threading.RLock()
+        # 等待同账号的网络操作必须让出 Hub，不能依赖宿主是否替换 threading。
+        self._quota_refresh_locks: WeakValueDictionary[str, CooperativeLock] = WeakValueDictionary()
+        self._token_refresh_locks: WeakValueDictionary[str, CooperativeLock] = WeakValueDictionary()
         self._quota_auto_refresh_worker: Any | None = None
+        self._delayed_refreshes = Group()
         self._quota_recovered_callback: Callable[[str], Any] | None = None
         self._log_repository = log_repository
         self._active_auth_file_name: str | None = None
-        self._candidate_state_lock = threading.RLock()
-        self._candidate_prepare_locks: dict[str, threading.Lock] = {}
+        self._candidate_state_lock = RLock()
+        self._candidate_prepare_locks: WeakValueDictionary[str, CooperativeLock] = WeakValueDictionary()
         self._usage_refresh_next_at: dict[str, float] = {}
 
     def set_quota_recovered_callback(self, callback: Callable[[str], Any] | None) -> None:
@@ -290,6 +292,13 @@ class CodexOAuthService:
             interval_seconds,
             file_delay_seconds,
         )
+
+    def close(self) -> None:
+        """在应用关闭日志和仓储前，停止定时轮询和延迟用量刷新。"""
+        worker, self._quota_auto_refresh_worker = self._quota_auto_refresh_worker, None
+        if worker is not None:
+            worker.kill()
+        self._delayed_refreshes.kill()
 
     def refresh_all_auth_file_quota_snapshots(
         self,
@@ -635,10 +644,7 @@ class CodexOAuthService:
         with self._candidate_state_lock:
             if self._active_auth_file_name == candidate.name:
                 return None if self._is_quota_cooling_down(candidate.name) else candidate
-            prepare_lock = self._candidate_prepare_locks.get(candidate.name)
-            if prepare_lock is None:
-                prepare_lock = threading.Lock()
-                self._candidate_prepare_locks[candidate.name] = prepare_lock
+            prepare_lock = self._candidate_prepare_locks.setdefault(candidate.name, CooperativeLock())
 
         # 单账号等待不持有共享状态锁；配额刷新可以独立标记额度耗尽。
         with prepare_lock:
@@ -793,11 +799,12 @@ class CodexOAuthService:
         try:
             from gevent import spawn_later
 
-            spawn_later(
+            task = spawn_later(
                 CODEX_USAGE_ACTIVE_REFRESH_DELAY_SECONDS,
                 self.refresh_auth_file_quota_snapshot,
                 name,
             )
+            self._delayed_refreshes.add(task)
         except Exception as exc:
             with self._candidate_state_lock:
                 self._usage_refresh_next_at.pop(name, None)
@@ -1135,14 +1142,10 @@ class CodexOAuthService:
             return "auth_failed"
         return ""
 
-    def _get_quota_refresh_lock(self, name: str) -> threading.Lock:
+    def _get_quota_refresh_lock(self, name: str) -> CooperativeLock:
         """返回单个认证文件的配额刷新锁。"""
-        with self._quota_refresh_lock_guard:
-            quota_lock = self._quota_refresh_locks.get(name)
-            if quota_lock is None:
-                quota_lock = threading.Lock()
-                self._quota_refresh_locks[name] = quota_lock
-            return quota_lock
+        with self._candidate_state_lock:
+            return self._quota_refresh_locks.setdefault(name, CooperativeLock())
 
     def _build_skipped_quota_refresh_result(self, name: str) -> dict[str, Any]:
         """构造重复配额刷新被跳过时的兼容响应。"""
@@ -2226,14 +2229,10 @@ class CodexOAuthService:
             raise ValueError("Token response missing access_token")
         return payload
 
-    def _get_token_refresh_lock(self, name: str) -> threading.Lock:
+    def _get_token_refresh_lock(self, name: str) -> CooperativeLock:
         """返回单个认证文件的 token 刷新锁。"""
-        with self._token_refresh_lock_guard:
-            token_lock = self._token_refresh_locks.get(name)
-            if token_lock is None:
-                token_lock = threading.Lock()
-                self._token_refresh_locks[name] = token_lock
-            return token_lock
+        with self._candidate_state_lock:
+            return self._token_refresh_locks.setdefault(name, CooperativeLock())
 
     def _refresh_auth_file(
         self,

@@ -466,6 +466,32 @@ class ApiKeyManagementTests(unittest.TestCase):
         ApiKeyRepository(factory)
         self.assertEqual(1, len(repository.get()))
 
+    def test_slow_reservation_does_not_block_release_of_another_key(self) -> None:
+        service = self.api_key_service
+        first = service.create_api_key(name="one", request_limits={"max_concurrency": 1})
+        second = service.create_api_key(name="two")
+        release = service.acquire_request(first)
+        entered = gevent.event.Event()
+        resume = gevent.event.Event()
+        original = service._repository.reserve_request
+
+        def slow_reservation(*args, **kwargs):
+            entered.set()
+            resume.wait(timeout=3)
+            return original(*args, **kwargs)
+
+        with patch.object(service._repository, "reserve_request", side_effect=slow_reservation):
+            reservation = gevent.spawn(service.acquire_request, second)
+            try:
+                self.assertTrue(entered.wait(timeout=1))
+                other = gevent.spawn(release)
+                other.get(timeout=1)
+                self.assertNotIn(first["id"], service._inflight_counts)
+            finally:
+                resume.set()
+                reservation.get(timeout=2)()
+        self.assertFalse(service._inflight_counts)
+
     def test_request_limits_are_atomic_and_rejections_do_not_consume_quota(self) -> None:
         key = self.api_key_service.create_api_key(request_limits={"max_concurrency": 3, "request_quota_per_minute": 4})
 

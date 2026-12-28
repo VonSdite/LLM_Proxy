@@ -5,13 +5,13 @@
 from __future__ import annotations
 
 import base64
-import time
 from collections.abc import Callable
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urlparse
 
 import requests
+from gevent import sleep
 
 PROXY_WARNING_CONFIRM_TIMEOUT_SECONDS = 20
 PROXY_WARNING_ERROR_CODE = "proxy_warning_required"
@@ -113,7 +113,7 @@ def request_with_proxy_warning_retry(
     retry_status = upstream_status
     for delay_seconds in retry_delays_seconds:
         if delay_seconds > 0:
-            time.sleep(delay_seconds)
+            sleep(delay_seconds)
         retry_response = send_request()
         retry_confirmation_url = extract_proxy_warning_confirmation_url(retry_response) or ""
         if not retry_confirmation_url:

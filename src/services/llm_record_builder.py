@@ -8,6 +8,15 @@ import json
 from datetime import datetime
 from typing import Any
 
+from ..proxy_core.stream_text import (
+    accumulated_text,
+    append_text_delta,
+    finish_chat_message,
+    finish_response_item,
+    finish_text_fields,
+    indexed_part,
+)
+
 _GENERATION_FIELDS = (
     "temperature",
     "top_p",
@@ -290,7 +299,7 @@ def _merge_text(target: dict[str, Any], field: str, value: Any, *, replace: bool
     if replace:
         target[field] = value
     else:
-        target[field] = str(target.get(field) or "") + value
+        append_text_delta(target, field, value)
 
 
 def _merge_name(target: dict[str, Any], incoming: Any) -> None:
@@ -308,20 +317,13 @@ def _merge_name(target: dict[str, Any], incoming: Any) -> None:
 def _merge_chat_tool_calls(message: dict[str, Any], calls: Any) -> None:
     if not isinstance(calls, list):
         return
-    target_calls = message.setdefault("tool_calls", [])
-    if not isinstance(target_calls, list):
-        target_calls = []
-        message["tool_calls"] = target_calls
+    message.setdefault("tool_calls", [])
     for position, call in enumerate(calls):
         if not isinstance(call, dict):
             continue
-        index = _integer(call.get("index"), position)
-        while len(target_calls) <= index:
-            target_calls.append({"type": "function", "function": {}})
-        target = target_calls[index]
-        if not isinstance(target, dict):
-            target = {"type": "function", "function": {}}
-            target_calls[index] = target
+        target = indexed_part(message, "tool_calls", call.get("index"), default=position)
+        if not target:
+            target.update({"type": "function", "function": {}})
         if call.get("id") not in (None, ""):
             target["id"] = call["id"]
         if call.get("type") not in (None, ""):
@@ -389,6 +391,7 @@ def _parse_chat_stream(events: list[Any], result: dict[str, Any]) -> None:
     for index in sorted(choices):
         entry = choices[index]
         message = entry["message"]
+        finish_chat_message(message)
         message.setdefault("role", "assistant")
         message["choice_index"] = index
         message["finish_reason"] = entry["finish_reason"]
@@ -398,18 +401,10 @@ def _parse_chat_stream(events: list[Any], result: dict[str, Any]) -> None:
     result["terminal"] = saw_done or bool(output) and all(item["finish_reason"] is not None for item in output)
 
 
-def _coerce_content_list(target: dict[str, Any], field: str) -> list[Any]:
-    value = target.get(field)
-    if not isinstance(value, list):
-        value = []
-        target[field] = value
-    return value
-
-
 def _merge_block(target: dict[str, Any], source: dict[str, Any]) -> None:
     for field, value in source.items():
         if field in {"text", "refusal", "thinking", "signature"} and isinstance(value, str):
-            current = str(target.get(field) or "")
+            current = accumulated_text(target, field)
             if len(value) >= len(current):
                 target[field] = value
         elif value is not None:
@@ -438,14 +433,7 @@ def _ensure_response_item(
 
 
 def _response_content_block(item: dict[str, Any], payload: dict[str, Any], kind: str) -> dict[str, Any]:
-    content = _coerce_content_list(item, "content")
-    index = _integer(payload.get("content_index"), 0)
-    while len(content) <= index:
-        content.append({"type": kind})
-    block = content[index]
-    if not isinstance(block, dict):
-        block = {"type": kind}
-        content[index] = block
+    block = indexed_part(item, "content", payload.get("content_index"))
     block.setdefault("type", kind)
     return block
 
@@ -534,15 +522,16 @@ def _parse_responses_stream(events: list[Any], result: dict[str, Any]) -> None:
                 item = _ensure_response_item(
                     items, ids, {**payload, "item_id": raw_item.get("id") or payload.get("item_id")}, raw_item
                 )
-                _merge_block(item, raw_item)
+                _merge_block(
+                    item,
+                    {k: v for k, v in raw_item.items() if k not in {"content", "summary"} or not isinstance(v, list)},
+                )
                 for field in ("content", "summary"):
                     if isinstance(raw_item.get(field), list):
-                        target_list = _coerce_content_list(item, field)
+                        item.setdefault(field, [])
                         for index, block in enumerate(raw_item[field]):
-                            while len(target_list) <= index:
-                                target_list.append({})
-                            if isinstance(block, dict) and isinstance(target_list[index], dict):
-                                _merge_block(target_list[index], block)
+                            if isinstance(block, dict):
+                                _merge_block(indexed_part(item, field, index), block)
             continue
         if kind in {"response.content_part.added", "response.content_part.done"}:
             part = payload.get("part")
@@ -597,26 +586,17 @@ def _parse_responses_stream(events: list[Any], result: dict[str, Any]) -> None:
             part = payload.get("part")
             if isinstance(part, dict):
                 item = _ensure_response_item(items, ids, payload, {"type": "reasoning"})
-                summary = _coerce_content_list(item, "summary")
-                index = _integer(payload.get("summary_index"), len(summary))
-                while len(summary) <= index:
-                    summary.append({})
-                if isinstance(summary[index], dict):
-                    _merge_block(summary[index], part)
+                _merge_block(indexed_part(item, "summary", payload.get("summary_index"), default=None), part)
             continue
         if kind in {"response.reasoning_summary_text.delta", "response.reasoning_summary_text.done"}:
             item = _ensure_response_item(items, ids, payload, {"type": "reasoning"})
-            summary = _coerce_content_list(item, "summary")
-            index = _integer(payload.get("summary_index"), 0)
-            while len(summary) <= index:
-                summary.append({"type": "summary_text", "text": ""})
-            block = summary[index]
-            if not isinstance(block, dict):
-                block = {"type": "summary_text"}
-                summary[index] = block
+            block = indexed_part(item, "summary", payload.get("summary_index"))
+            block.setdefault("type", "summary_text")
             done = kind.endswith(".done")
             _merge_text(block, "text", payload.get("text") if done else payload.get("delta"), replace=done)
 
+    for item in items.values():
+        finish_response_item(item)
     if terminal_response is not None:
         _apply_terminal_response(terminal_response, result, terminal_status)
         terminal_output = terminal_response.get("output")
@@ -718,6 +698,7 @@ def _parse_claude_stream(events: list[Any], result: dict[str, Any]) -> None:
     content = []
     for index in order:
         block = blocks[index]
+        finish_text_fields(block)
         if block.get("type") == "tool_use" and "partial_json" in block:
             _add_issue(result["issues"], "incomplete_tool_arguments")
         content.append(copy.deepcopy(block))

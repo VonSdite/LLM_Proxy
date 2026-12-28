@@ -286,7 +286,7 @@ class CodexResponseAdapter:
         self.items: dict[int, dict[str, Any]] = {}
         self.done_indexes: set[int] = set()
         self.reasoning_emitted: set[str] = set()
-        self.reasoning_text: dict[str, str] = {}
+        self.reasoning_text: dict[str, list[str]] = {}
 
     def observe(self, payload: Any) -> Any:
         if not isinstance(payload, dict):
@@ -361,7 +361,7 @@ class CodexResponseAdapter:
                     chunks.extend(self._translate(model_name, original_request, translated_request, synthetic, state))
                 if item.get("type") == "reasoning" and self.delegate.target_format == "openai_chat":
                     text = "".join(part.get("text", "") for part in item.get("summary") or [] if isinstance(part, dict))
-                    current = self.reasoning_text.get(str(fields["item_id"]), "")
+                    current = "".join(self.reasoning_text.get(str(fields["item_id"]), ()))
                     suffix = text[len(current) :] if text.startswith(current) else ""
                     if suffix:
                         synthetic = StreamEvent(
@@ -403,7 +403,7 @@ class CodexResponseAdapter:
                 restored.get("delta"), str
             ):
                 key = str(restored.get("item_id") or restored.get("output_index") or "0")
-                self.reasoning_text[key] = self.reasoning_text.get(key, "") + restored["delta"]
+                self.reasoning_text.setdefault(key, []).append(restored["delta"])
         chunks = self.delegate.translate_stream_event(model_name, original_request, translated_request, event, state)
         if self.delegate.target_format == "openai_chat" and isinstance(restored, dict):
             item = restored.get("item")

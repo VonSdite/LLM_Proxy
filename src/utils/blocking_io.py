@@ -4,7 +4,7 @@ from collections.abc import Callable
 from functools import wraps
 from typing import ParamSpec, TypeVar, cast
 
-from gevent import get_hub
+from gevent import GreenletExit, Timeout, get_hub
 from gevent.monkey import get_original
 
 P = ParamSpec("P")
@@ -36,7 +36,13 @@ def run_blocking(function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) ->
     try:
         succeeded, result = task.get()
     except BaseException:
-        task.wait()
+        # 已提交的原生任务不会随协程一起停止。断连后又遇到关服或外层超时，
+        # 仍须等事务、文件操作退出，再让调用方归还互斥锁并传播最初的中断。
+        while not task.ready():
+            try:
+                task.wait()
+            except (GreenletExit, Timeout):
+                continue
         raise
     if not succeeded:
         raise cast(BaseException, result)

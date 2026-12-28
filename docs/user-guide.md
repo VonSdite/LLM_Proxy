@@ -114,8 +114,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - `/statistics`：统计与日志面板
 - `/users`：用户与白名单管理
 - `/providers`：Provider / Auth Group 管理
-- `/model-mappings`：模型映射；开启模型映射功能后显示
-- `/api-keys`：下游 API Key、模型权限、累计 Token 配额与并发/分钟/每日请求限制；开启 API Key 功能后显示
+- `/model-mappings`：模型映射、目标顺序、优先级与启停状态
+- `/api-keys`：下游 API Key 总开关、模型权限、累计 Token 配额与并发/分钟/每日请求限制
 - `/agents`：本机与 SSH 机器上的 Claude、Codex、Opencode v1 / v2、Hermes 配置管理
 - `/oauth`：Codex OAuth 认证文件与模型管理，页面提供总开关与网络管理弹窗
 - `/settings`：系统、登录、日志与数据记录设置
@@ -239,6 +239,7 @@ OAuth 模型是一个例外：模型 ID 直接使用 OAuth 模型目录里的裸
 - `logging.path`：日志目录，默认 `logs`
 - `logging.level`：日志级别，例如 `INFO`、`DEBUG`
 - `logging.llm_request_debug_enabled`：是否把下游/上游请求与响应写入 `logs/llm_request_trace.log`；四个阶段的认证、API Key、Cookie、Token 请求头和响应头，以及当前所有 Auth Group 条目配置的自定义头，均忽略头名大小写并将完整值记录为 `[REDACTED]`。普通头与实际转发报文保留原值，URL 查询参数及正文仍可能包含敏感信息
+- Provider 流式响应的上游、下游调试副本各保留前 1 MiB，超出时追加 `[Stream trace truncated]`。此限制仅适用于调试日志，不影响响应转发和独立的 LLM 数据记录
 - `oauth.enabled`：是否允许 OAuth 模型参与新请求；管理页面与网络管理始终可用
 - `oauth.proxy`：OAuth 登录、Codex 配额查询和 OAuth 上游请求使用的代理地址，留空表示不使用代理
 - `oauth.verify_ssl`：OAuth 网络请求是否校验证书，默认 `false`
@@ -282,6 +283,7 @@ Provider 的 `timeout_seconds` 控制连接和单次读取等待。请求级时�
 - `auth_group`：绑定一个凭据池；和 `api_key` 二选一，不能同时使用
 - `proxy`：上游代理地址
 - `timeout_seconds`：上游连接与读取等待超时，默认 `1200`；成功流式响应按读取等待计时
+- 内置模型发现和模型测试还使用 `timeout_seconds` 作为单次探测的总时限。留空时，内置模型发现每个候选地址默认 10 秒，模型测试每次尝试默认 1200 秒
 - `max_retries`：一次 Provider 上游操作允许的最大尝试次数，包含首次尝试；默认 `3`，设为 `1` 时只尝试一次
 - `verify_ssl`：是否校验证书；代码默认值为 `false`，公网 HTTPS 建议显式设为 `true`
 - `force_upstream_stream`：是否在下游非流式请求时强制使用上游流式请求；默认 `false`。启用后代理会聚合上游流式事件，再以非流式响应返回下游
@@ -332,6 +334,7 @@ Provider 与 Codex / Claude OAuth 的 `HTTP >= 400` 响应体最多读取 1 MiB�
 - 遇到 `429` 时，会优先参考 `Retry-After`，只让当前条目进入冷却
 - 在途请求较晚返回成功或较短的冷却时间时，当前有效的 429 冷却保持到期时间；全部可用凭据处于冷却时返回 `429` 和最早恢复时间的 `Retry-After`
 - 选中凭据时预留分钟及每日请求配额，真正派发后计入持久化用量；Hook 阶段提前结束会释放预留。内部重试的每次实际派发分别计数
+- 请求次数和 Token 用量分别更新。每次更新时，同一条目的分钟与每日用量在一个事务内提交
 - 遇到 `401` 时，当前条目会被标记为不可用，直到后台手动恢复
 - 后台支持清除冷却、启用、禁用、恢复、重置分钟用量、重置运行时状态
 
@@ -569,6 +572,8 @@ Codex 额度刷新包含后台每小时整轮查询、额度窗口到期查询�
 
 OAuth 认证文件、状态与模型目录的磁盘访问在原生线程池执行。状态文件的完整读改写串行执行，JSON 使用同目录原子替换，读取方获得完整快照。
 
+Codex 和 Claude 按认证文件串行刷新令牌。同一账号的等待请求在获得锁后读取最新凭据，不同账号可以独立刷新。应用正常关闭时停止 Codex 定期配额刷新和已安排的延迟用量刷新。
+
 ## 功能介绍
 
 ### 1. 代理与协议转换
@@ -598,6 +603,7 @@ OAuth 认证文件、状态与模型目录的磁盘访问在原生线程池执�
 - 支持导入 Provider JSON；同名 Provider 和 Auth Group 会追加数字后缀，Provider 的 `auth_group` 引用会同步使用导入后的 Auth Group 名称
 - Provider JSON 导入会按 Auth Group 重命名结果同步写入 Auth Entry 运行态和用量桶表项；相同主键使用导入值更新
 - 拉取上游模型列表并辅助填充 `model_list`
+- 重载期间使用当前 Provider 路由表。全部 Provider 构建成功后同时发布新路由和模型目录，构建失败时保留当前路由表
 - Provider 表单使用表格方式维护 `model_list`，支持底部 `+` 行新增模型，并通过行内和表头眼睛按钮控制模型在下游 `GET /v1/models` 中的可见性
 - Provider 表单支持单个或多个模型测试可用性、首字延迟与 TPS
 - Auth Group 增删改查
@@ -609,6 +615,7 @@ OAuth 认证文件、状态与模型目录的磁盘访问在原生线程池执�
 
 - “拉取模型” 属于控制平面预览请求；当 Provider 绑定 `auth_group` 时，必须显式选择一个 `Auth Entry` 发起请求
 - “拉取模型” 会使用当前 Provider 表单快照中的 Hook；Hook 返回模型列表时使用该结果，Hook 返回 `None` 时继续使用内置模型端点探测
+- 内置模型发现按候选地址独立计时。一个地址超时后继续尝试下一个地址，全部失败时返回各次探测的错误
 - “测试模型” 也属于控制平面请求，要求显式选择一个 `Auth Entry`
 - 模型测试不会进入正式运行态调度，不会写入 Auth Group 的冷却、并发和配额状态
 
@@ -621,7 +628,8 @@ Provider 编辑页的模型测试基于当前表单快照执行，不要求先�
 - 兼容 `legacy api_key` 和 `auth_group + auth_entry_id`
 - 会复用当前 Provider 的 `source_format`、`proxy`、`timeout_seconds`、`verify_ssl` 和 Hook 配置
 - 如果上游支持 usage 返回，测试链路会主动请求 usage，用于计算 TPS
-- 批量测试时会先锁定本次选中的目标行，再按顺序逐条请求
+- 每次尝试从发起上游请求开始计时，包含连接与接收响应。持续心跳不延长总时限。收到协议终止事件即可结束读取，超时后按 `max_retries` 和退避规则处理
+- 批量测试按选中时的顺序逐条请求，仅锁定正在请求的行。等待中的行可以编辑或移除
 - 每个模型一拿到结果就会立即回填到表格，不需要等待整批结束
 - 在 Provider 和模型映射的测试结果列，悬停「失败」标签或旁边的问号可查看该模型的错误信息。也可用 Tab 键聚焦或点按标签。缺少详细错误时，浮窗提示检查地址、认证与代理
 - 基准请求使用 `stream=true`、`max_tokens=192`，省略 `temperature` 和 `top_p`；GLM Claude 测试使用低档思考预算并保留正文额度
@@ -648,6 +656,7 @@ Provider 编辑页的模型测试基于当前表单快照执行，不要求先�
 - OAuth 管理：`/oauth`
 - 系统设置：`/settings`
 - 白名单按 IP 控制
+- 服务按最近使用顺序缓存最多 4096 个 IP 的用户查询结果，包含未登记地址。修改用户时对应缓存失效，其他 IP 的查询可独立进行
 - 当 `chat.whitelist_enabled=true` 时，只有已登记且启用白名单权限的用户 IP 才能访问代理接口
 - 已登记 IP 始终按用户模型权限限制请求与模型目录；当 `chat.whitelist_enabled=false` 时，未登记 IP 不受用户模型权限限制，已登记用户的白名单访问状态不参与准入
 - API Key 校验启用时，请求还需满足该 Key 的模型权限；已登记用户的有效模型范围为用户权限与 Key 权限的交集
@@ -673,9 +682,9 @@ Provider 编辑页的模型测试基于当前表单快照执行，不要求先�
 - 用量与请求明细的 Token 表头使用“输入Tok”“输出Tok”“缓存Tok”和“总Tok”；缓存Tok 表示缓存读取 Token，已包含在输入Tok 中
 - 全部用量表格与请求明细使用自适应列宽，表头、数据行与合计行保持对齐并至少铺满容器。列标题完整单行显示，最小列宽包含标题、说明和排序图标；数值列按完整数值、单位及合计保留可读下限，用户名列默认 72px，长用户名完整换行。IP 列按当前已加载数据中的最长地址与表头测量宽度，IPv4 与 IPv6 均完整单行显示；请求模型、映射模型和响应模型三列分别按本列内容计算，短列收窄，长列按需分配空间，达到内容所需宽度时停止自动扩张，空间不足时长模型名完整换行。剩余空间由未手动调整的数值列分配。刷新、筛选和翻页后重新计算；窄屏支持表格内部横向滚动。请求明细的时间保留完整年月日和时分秒，单行显示，默认宽度为 144px。拖动表头右边界可保存手动列宽，双击边界恢复自动宽度，示例见 [统计口径](statistics-design.md)
 - 统计面板支持按当前筛选条件导出和导入统计迁移 JSON
-- 统计迁移 JSON 包含 `request_logs` 请求明细和 `daily_request_stats` 日聚合统计
+- 统计迁移 JSON 的 `request_logs` 明细和 `daily_request_stats` 日聚合来自同一数据库快照。导入时两张表在同一事务内写入，任一行校验或写入失败时整包回滚
 - 请求明细导入按 IP、请求模型、响应模型、Token 数、开始时间和结束时间识别重复行；重复行跳过，新行插入
-- 日聚合统计导入按日期、IP、请求模型、响应模型写入；相同维度累加请求数和 Token 数，不存在的维度插入新行
+- 日聚合统计按日期、IP、请求模型、映射目标模型和响应模型写入。相同维度累加请求数和 Token 数，不存在的维度插入新行
 
 ### 6. Hook 扩展
 
@@ -813,7 +822,7 @@ providers:
 
 - Provider 级：`providers[].safe_desensitization_enabled`
 - OAuth 级：`oauth.safe_desensitization_enabled`，覆盖 Codex 路径（含图片生成 prompt）
-- 模型映射级：映射编辑页的脱敏开关，即使目标 Provider 或 OAuth 未开启，该映射的请求也会强制脱敏
+- 模型映射级：映射编辑页的脱敏开关，即使目标 Provider 或 OAuth 未开启，该映射的请求也会强制脱敏。请求切换到其他目标时，已启用的映射级脱敏持续到本次请求结束
 
 Provider 路径开启后，同时不再向上游转发凭据类客户端请求头（`cookie`、`set-cookie`、`api-key`、`x-api-key`、`x-goog-api-key`、`x-auth-token`、`x-session-token`、`x-csrf-token`、`x-amz-security-token`）。
 

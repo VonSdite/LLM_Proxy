@@ -25,6 +25,7 @@ logging:
   level: INFO
   # 开启后会把下游请求、上游请求、上游响应、下游响应写入
   # logs/llm_request_trace.log，内容按 HTTP 报文风格换行记录。
+  # 流式响应的上游、下游调试副本各保留前 1 MiB，超出时附加截断标记。
   llm_request_debug_enabled: false
 
 llm_recording:
@@ -85,7 +86,8 @@ auth_groups:
         max_concurrency: 2
 
 providers:
-  # timeout_seconds 控制连接与读取等待；错误响应体另有 5 秒和 1 MiB 的边界。
+  # timeout_seconds 控制代理连接与读取等待，错误响应体另有 5 秒和 1 MiB 的边界。
+  # 管理端模型测试按每次尝试、内置模型发现按每个候选地址使用该时限。
   # max_retries 包含首次尝试；重试使用协作退避，单凭据 Retry-After 超过 30 秒时返回客户端。
   - name: openai-chat
     # enabled: true  # optional, defaults to true; disabled providers are hidden from /v1/models

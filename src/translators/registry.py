@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from ..proxy_core.contracts import DownstreamChunk, StreamEvent
+from ..proxy_core.stream_text import accumulated_text, append_text_delta
 from ..proxy_core.usage import claude_usage_to_openai
 from .annotation_utils import copy_logprobs, responses_annotations_to_chat
 from .claude_bridge import (
@@ -395,7 +396,7 @@ class OpenAIResponsesTranslator:
                 state["saw_text"] = True
                 response_text = state.setdefault("response_text", {})
                 item_id = str(payload.get("item_id") or payload.get("output_index") or "0")
-                response_text[item_id] = str(response_text.get(item_id) or "") + delta
+                append_text_delta(response_text, item_id, delta)
                 outputs.append(
                     DownstreamChunk(
                         kind="json",
@@ -476,7 +477,7 @@ class OpenAIResponsesTranslator:
             if isinstance(text, str) and text:
                 response_text = state.setdefault("response_text", {})
                 item_id = str(payload.get("item_id") or payload.get("output_index") or "0")
-                current = str(response_text.get(item_id) or "")
+                current = accumulated_text(response_text, item_id)
                 text_delta = text[len(current) :] if text.startswith(current) else text
                 if text_delta:
                     response_text[item_id] = text

@@ -85,6 +85,21 @@ class RecordingTests(unittest.TestCase):
             lines.extend(json.loads(line) for line in raw.splitlines())
         return lines, paths
 
+    def test_slow_recording_directory_lookup_yields_before_capture(self):
+        resolve = Path.resolve
+        caller = get_original("_thread", "get_ident")()
+        workers = []
+
+        def tracked_lookup(path, *args, **kwargs):
+            if path == self.directory:
+                workers.append(get_original("_thread", "get_ident")())
+            return resolve(path, *args, **kwargs)
+
+        with patch.object(Path, "resolve", tracked_lookup):
+            capture = self.capture()
+        self.assertTrue(workers and caller not in workers)
+        capture.finish("cancelled")
+
     def test_disabled_does_not_copy_or_create_directory(self):
         self.config.enabled = False
         body = {"model": "public", "messages": [{"role": "user", "content": "private"}]}
@@ -177,6 +192,16 @@ class RecordingTests(unittest.TestCase):
         prompt_path = self.directory / "prompts" / f"{reference.removeprefix('sha256:')}.json"
         self.assertEqual({"role": "system", "content": "Use Chinese."}, json.loads(prompt_path.read_text("utf-8")))
         self.assertNotIn("usage", record)
+
+    def test_out_of_order_sparse_tool_call_indices_only_store_received_arguments(self):
+        capture = self.capture()
+        for index, delta in [(53, "b"), (0, "a"), (53, "c")]:
+            call = {"index": index, "function": {"arguments": delta}}
+            capture.feed(sse({"choices": [{"delta": {"tool_calls": [call]}}]}))
+        self.finish(capture, sse("[DONE]"))
+        records, _ = self.close_and_read()
+        calls = records[0]["output"][0]["tool_calls"]
+        self.assertEqual(["a", "bc"], [item["function"]["arguments"] for item in calls])
 
     def test_chat_stream_handles_split_utf8_parallel_tools_and_missing_response_model(self):
         capture = self.capture(response_model=None)

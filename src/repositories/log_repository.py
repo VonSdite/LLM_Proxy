@@ -961,6 +961,7 @@ class LogRepository:
         offset = (page - 1) * page_size
 
         with self._get_connection() as conn:
+            conn.execute("BEGIN")
             cursor = conn.cursor()
             conditions = []
             params = []
@@ -1089,6 +1090,14 @@ class LogRepository:
             return cursor.fetchall()
 
     @database_operation()
+    def export_statistics_package(self, **filters: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """明细和日汇总共享同一 WAL 读快照，导出期间允许其他连接写入。"""
+        with self._get_connection() as conn:
+            conn.execute("BEGIN")
+            cursor = conn.cursor()
+            return self._export_request_logs(cursor, **filters), self._export_daily_stats(cursor, **filters)
+
+    @database_operation()
     def export_request_logs(
         self,
         start_date: str | None = None,
@@ -1101,54 +1110,76 @@ class LogRepository:
     ) -> list[dict[str, Any]]:
         """按条件导出请求明细原始行。"""
         with self._get_connection() as conn:
-            cursor = conn.cursor()
-            conditions = []
-            params: list[Any] = []
-
-            if start_date:
-                conditions.append("l.start_time >= ?")
-                params.append(f"{start_date} 00:00:00.000000")
-            if end_date:
-                conditions.append('l.start_time < DATE(?, "+1 day")')
-                params.append(end_date)
-            self._append_text_filter(conditions, params, "u.username", username)
-            self._append_text_filter(conditions, params, "l.request_model", request_model)
-            self._append_text_filter(conditions, params, "l.ip_address", ip_address)
-            self._append_text_filter(conditions, params, "l.response_model", response_model)
-            self._append_text_filter(conditions, params, "l.target_model_id", target_model_id)
-
-            where_clause = " AND ".join(conditions) if conditions else "1=1"
-            cursor.execute(
-                f"""
-                SELECT
-                    l.id,
-                    l.api_key_id,
-                    l.ip_address,
-                    l.request_model,
-                    l.target_model_id,
-                    l.response_model,
-                    l.total_tokens,
-                    l.prompt_tokens,
-                    l.completion_tokens,
-                    l.usage_status,
-                    l.cache_read_input_tokens,
-                    l.cache_creation_input_tokens,
-                    l.cache_usage_status,
-                    l.auth_file_name,
-                    l.auth_account_id,
-                    l.estimated_cost_usd,
-                    l.outcome, l.http_status, l.error_type, l.error_message, l.is_stream, l.duration_ms, l.first_token_latency_ms, {REQUEST_TPS_SQL} AS tps, {REQUEST_TPS_REASON_SQL} AS tps_unavailable_reason, l.upstream_attempts,
-                    l.start_time,
-                    l.end_time,
-                    l.created_at
-                FROM request_logs l
-                LEFT JOIN users u ON l.ip_address = u.ip_address
-                WHERE {where_clause}
-                ORDER BY l.start_time ASC, l.id ASC
-                """,
-                params,
+            return self._export_request_logs(
+                conn.cursor(),
+                start_date,
+                end_date,
+                username,
+                request_model,
+                response_model,
+                ip_address,
+                target_model_id,
             )
-            return [dict(row) for row in cursor.fetchall()]
+
+    def _export_request_logs(
+        self,
+        cursor: SQLiteCursor,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        username: str | Sequence[str] | None = None,
+        request_model: str | Sequence[str] | None = None,
+        response_model: str | Sequence[str] | None = None,
+        ip_address: str | Sequence[str] | None = None,
+        target_model_id: str | Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """按条件导出请求明细原始行。"""
+        conditions = []
+        params: list[Any] = []
+
+        if start_date:
+            conditions.append("l.start_time >= ?")
+            params.append(f"{start_date} 00:00:00.000000")
+        if end_date:
+            conditions.append('l.start_time < DATE(?, "+1 day")')
+            params.append(end_date)
+        self._append_text_filter(conditions, params, "u.username", username)
+        self._append_text_filter(conditions, params, "l.request_model", request_model)
+        self._append_text_filter(conditions, params, "l.ip_address", ip_address)
+        self._append_text_filter(conditions, params, "l.response_model", response_model)
+        self._append_text_filter(conditions, params, "l.target_model_id", target_model_id)
+
+        where_clause = " AND ".join(conditions) if conditions else "1=1"
+        cursor.execute(
+            f"""
+            SELECT
+                l.id,
+                l.api_key_id,
+                l.ip_address,
+                l.request_model,
+                l.target_model_id,
+                l.response_model,
+                l.total_tokens,
+                l.prompt_tokens,
+                l.completion_tokens,
+                l.usage_status,
+                l.cache_read_input_tokens,
+                l.cache_creation_input_tokens,
+                l.cache_usage_status,
+                l.auth_file_name,
+                l.auth_account_id,
+                l.estimated_cost_usd,
+                l.outcome, l.http_status, l.error_type, l.error_message, l.is_stream, l.duration_ms, l.first_token_latency_ms, {REQUEST_TPS_SQL} AS tps, {REQUEST_TPS_REASON_SQL} AS tps_unavailable_reason, l.upstream_attempts,
+                l.start_time,
+                l.end_time,
+                l.created_at
+            FROM request_logs l
+            LEFT JOIN users u ON l.ip_address = u.ip_address
+            WHERE {where_clause}
+            ORDER BY l.start_time ASC, l.id ASC
+            """,
+            params,
+        )
+        return [dict(row) for row in cursor]
 
     @database_operation()
     def export_daily_stats(
@@ -1163,182 +1194,214 @@ class LogRepository:
     ) -> list[dict[str, Any]]:
         """按条件导出日聚合统计原始行。"""
         with self._get_connection() as conn:
-            cursor = conn.cursor()
-            conditions = []
-            params: list[Any] = []
-
-            if start_date:
-                conditions.append("d.stat_date >= ?")
-                params.append(start_date)
-            if end_date:
-                conditions.append("d.stat_date <= ?")
-                params.append(end_date)
-            self._append_text_filter(conditions, params, "u.username", username)
-            self._append_text_filter(conditions, params, "d.request_model", request_model)
-            self._append_text_filter(conditions, params, "d.response_model", response_model)
-            self._append_text_filter(conditions, params, "d.target_model_id", target_model_id)
-            self._append_text_filter(conditions, params, "d.ip_address", ip_address)
-
-            where_clause = " AND ".join(conditions) if conditions else "1=1"
-            cursor.execute(
-                f"""
-                SELECT
-                    d.stat_date,
-                    d.ip_address,
-                    d.request_model,
-                    d.target_model_id,
-                    d.response_model,
-                    d.request_count,
-                    d.total_tokens,
-                    d.prompt_tokens,
-                    d.completion_tokens,
-                    d.usage_status,
-                    d.cache_read_input_tokens,
-                    d.cache_creation_input_tokens,
-                    d.cache_known_prompt_tokens,
-                    d.cache_usage_status
-                FROM daily_request_stats d
-                LEFT JOIN users u ON d.ip_address = u.ip_address
-                WHERE {where_clause}
-                ORDER BY d.stat_date ASC, COALESCE(d.ip_address, '') ASC,
-                    d.request_model ASC, d.target_model_id ASC, d.response_model ASC
-                """,
-                params,
+            return self._export_daily_stats(
+                conn.cursor(),
+                start_date,
+                end_date,
+                username,
+                request_model,
+                ip_address,
+                response_model,
+                target_model_id,
             )
-            return [dict(row) for row in cursor.fetchall()]
+
+    def _export_daily_stats(
+        self,
+        cursor: SQLiteCursor,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        username: str | Sequence[str] | None = None,
+        request_model: str | Sequence[str] | None = None,
+        ip_address: str | Sequence[str] | None = None,
+        response_model: str | Sequence[str] | None = None,
+        target_model_id: str | Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """按条件导出日聚合统计原始行。"""
+        conditions = []
+        params: list[Any] = []
+
+        if start_date:
+            conditions.append("d.stat_date >= ?")
+            params.append(start_date)
+        if end_date:
+            conditions.append("d.stat_date <= ?")
+            params.append(end_date)
+        self._append_text_filter(conditions, params, "u.username", username)
+        self._append_text_filter(conditions, params, "d.request_model", request_model)
+        self._append_text_filter(conditions, params, "d.response_model", response_model)
+        self._append_text_filter(conditions, params, "d.target_model_id", target_model_id)
+        self._append_text_filter(conditions, params, "d.ip_address", ip_address)
+
+        where_clause = " AND ".join(conditions) if conditions else "1=1"
+        cursor.execute(
+            f"""
+            SELECT
+                d.stat_date,
+                d.ip_address,
+                d.request_model,
+                d.target_model_id,
+                d.response_model,
+                d.request_count,
+                d.total_tokens,
+                d.prompt_tokens,
+                d.completion_tokens,
+                d.usage_status,
+                d.cache_read_input_tokens,
+                d.cache_creation_input_tokens,
+                d.cache_known_prompt_tokens,
+                d.cache_usage_status
+            FROM daily_request_stats d
+            LEFT JOIN users u ON d.ip_address = u.ip_address
+            WHERE {where_clause}
+            ORDER BY d.stat_date ASC, COALESCE(d.ip_address, '') ASC,
+                d.request_model ASC, d.target_model_id ASC, d.response_model ASC
+            """,
+            params,
+        )
+        return [dict(row) for row in cursor]
 
     @database_operation(write=True)
-    def import_daily_stats(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
-        """导入日聚合统计，遇到相同唯一维度时累加数值。"""
+    def import_statistics_package(
+        self, request_logs: list[dict[str, Any]], daily_stats: list[dict[str, Any]]
+    ) -> tuple[dict[str, int], dict[str, int]]:
+        """同一写事务逐行校验与导入，任一明细或日汇总失败时整包回滚。"""
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.cursor()
+            return self._import_request_logs(cursor, request_logs), self._import_daily_stats(cursor, daily_stats)
+
+    def import_daily_stats(self, rows: list[dict[str, Any]]) -> dict[str, int]:
+        """单独导入日聚合统计。"""
+        return self.import_statistics_package([], rows)[1]
+
+    def _import_daily_stats(self, cursor: SQLiteCursor, rows: list[dict[str, Any]]) -> dict[str, int]:
+        """按日聚合维度累加。"""
         now_text = now_local_datetime_text()
-        normalized_rows = [self._normalize_daily_stat_row(row) for row in rows]
         inserted_count = 0
         updated_count = 0
+        for raw in rows:
+            row = self._normalize_daily_stat_row(raw)
+            if self._daily_stat_exists(cursor, row):
+                updated_count += 1
+                self._update_daily_stat(cursor, row, now_text)
+                continue
+            else:
+                inserted_count += 1
 
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            for row in normalized_rows:
-                if self._daily_stat_exists(cursor, row):
-                    updated_count += 1
-                    self._update_daily_stat(cursor, row, now_text)
-                    continue
-                else:
-                    inserted_count += 1
-
-                cursor.execute(
-                    """
-                    INSERT INTO daily_request_stats
-                    (
-                        stat_date, ip_address, request_model, target_model_id, response_model,
-                        request_count, total_tokens, prompt_tokens, completion_tokens, usage_status,
-                        cache_read_input_tokens, cache_creation_input_tokens,
-                        cache_known_prompt_tokens, cache_usage_status,
-                        created_at, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(stat_date, ip_address, request_model, target_model_id, response_model)
-                    DO UPDATE SET
-                        request_count = request_count + excluded.request_count,
-                        total_tokens = total_tokens + excluded.total_tokens,
-                        prompt_tokens = prompt_tokens + excluded.prompt_tokens,
-                        completion_tokens = completion_tokens + excluded.completion_tokens,
-                        cache_read_input_tokens = cache_read_input_tokens + excluded.cache_read_input_tokens,
-                        cache_creation_input_tokens = cache_creation_input_tokens + excluded.cache_creation_input_tokens,
-                        cache_known_prompt_tokens = cache_known_prompt_tokens + excluded.cache_known_prompt_tokens,
-                        usage_status = CASE
-                            WHEN usage_status = 'unknown' AND excluded.usage_status = 'unknown' THEN 'unknown'
-                            WHEN usage_status = 'known' AND excluded.usage_status = 'known' THEN 'known'
-                            ELSE 'partial'
-                        END,
-                        cache_usage_status = CASE
-                            WHEN cache_usage_status = 'unknown' AND excluded.cache_usage_status = 'unknown'
-                                THEN 'unknown'
-                            WHEN cache_usage_status = 'known' AND excluded.cache_usage_status = 'known'
-                                THEN 'known'
-                            ELSE 'partial'
-                        END,
-                        updated_at = excluded.updated_at
-                    """,
-                    (
-                        row["stat_date"],
-                        row["ip_address"],
-                        row["request_model"],
-                        row["target_model_id"],
-                        row["response_model"],
-                        row["request_count"],
-                        row["total_tokens"],
-                        row["prompt_tokens"],
-                        row["completion_tokens"],
-                        row["usage_status"],
-                        row["cache_read_input_tokens"],
-                        row["cache_creation_input_tokens"],
-                        row["cache_known_prompt_tokens"],
-                        row["cache_usage_status"],
-                        now_text,
-                        now_text,
-                    ),
+            cursor.execute(
+                """
+                INSERT INTO daily_request_stats
+                (
+                    stat_date, ip_address, request_model, target_model_id, response_model,
+                    request_count, total_tokens, prompt_tokens, completion_tokens, usage_status,
+                    cache_read_input_tokens, cache_creation_input_tokens,
+                    cache_known_prompt_tokens, cache_usage_status,
+                    created_at, updated_at
                 )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(stat_date, ip_address, request_model, target_model_id, response_model)
+                DO UPDATE SET
+                    request_count = request_count + excluded.request_count,
+                    total_tokens = total_tokens + excluded.total_tokens,
+                    prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+                    completion_tokens = completion_tokens + excluded.completion_tokens,
+                    cache_read_input_tokens = cache_read_input_tokens + excluded.cache_read_input_tokens,
+                    cache_creation_input_tokens = cache_creation_input_tokens + excluded.cache_creation_input_tokens,
+                    cache_known_prompt_tokens = cache_known_prompt_tokens + excluded.cache_known_prompt_tokens,
+                    usage_status = CASE
+                        WHEN usage_status = 'unknown' AND excluded.usage_status = 'unknown' THEN 'unknown'
+                        WHEN usage_status = 'known' AND excluded.usage_status = 'known' THEN 'known'
+                        ELSE 'partial'
+                    END,
+                    cache_usage_status = CASE
+                        WHEN cache_usage_status = 'unknown' AND excluded.cache_usage_status = 'unknown'
+                            THEN 'unknown'
+                        WHEN cache_usage_status = 'known' AND excluded.cache_usage_status = 'known'
+                            THEN 'known'
+                        ELSE 'partial'
+                    END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    row["stat_date"],
+                    row["ip_address"],
+                    row["request_model"],
+                    row["target_model_id"],
+                    row["response_model"],
+                    row["request_count"],
+                    row["total_tokens"],
+                    row["prompt_tokens"],
+                    row["completion_tokens"],
+                    row["usage_status"],
+                    row["cache_read_input_tokens"],
+                    row["cache_creation_input_tokens"],
+                    row["cache_known_prompt_tokens"],
+                    row["cache_usage_status"],
+                    now_text,
+                    now_text,
+                ),
+            )
 
         return {
-            "count": len(normalized_rows),
+            "count": len(rows),
             "inserted_count": inserted_count,
             "updated_count": updated_count,
             "merged_count": updated_count,
         }
 
-    @database_operation(write=True)
-    def import_request_logs(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
-        """导入请求明细，遇到相同明细数据时跳过。"""
+    def import_request_logs(self, rows: list[dict[str, Any]]) -> dict[str, int]:
+        """单独导入请求明细。"""
+        return self.import_statistics_package(rows, [])[0]
+
+    def _import_request_logs(self, cursor: SQLiteCursor, rows: list[dict[str, Any]]) -> dict[str, int]:
+        """按请求业务字段去重。"""
         now_text = now_local_datetime_text()
-        normalized_rows = [self._normalize_request_log_row(row, default_created_at=now_text) for row in rows]
         inserted_count = 0
         skipped_count = 0
+        for raw in rows:
+            row = self._normalize_request_log_row(raw, default_created_at=now_text)
+            if self._request_log_exists(cursor, row):
+                skipped_count += 1
+                continue
 
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            for row in normalized_rows:
-                if self._request_log_exists(cursor, row):
-                    skipped_count += 1
-                    continue
-
-                cursor.execute(
-                    """
-                    INSERT INTO request_logs
-                    (
-                        api_key_id, ip_address, request_model, target_model_id, response_model, total_tokens,
-                        prompt_tokens, completion_tokens, usage_status,
-                        cache_read_input_tokens, cache_creation_input_tokens, cache_usage_status,
-                        auth_file_name, auth_account_id, estimated_cost_usd,
-                        start_time, end_time, created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        row["api_key_id"],
-                        row["ip_address"],
-                        row["request_model"],
-                        row["target_model_id"],
-                        row["response_model"],
-                        row["total_tokens"],
-                        row["prompt_tokens"],
-                        row["completion_tokens"],
-                        row["usage_status"],
-                        row["cache_read_input_tokens"],
-                        row["cache_creation_input_tokens"],
-                        row["cache_usage_status"],
-                        row["auth_file_name"],
-                        row["auth_account_id"],
-                        row["estimated_cost_usd"],
-                        row["start_time"],
-                        row["end_time"],
-                        row["created_at"],
-                    ),
+            cursor.execute(
+                """
+                INSERT INTO request_logs
+                (
+                    api_key_id, ip_address, request_model, target_model_id, response_model, total_tokens,
+                    prompt_tokens, completion_tokens, usage_status,
+                    cache_read_input_tokens, cache_creation_input_tokens, cache_usage_status,
+                    auth_file_name, auth_account_id, estimated_cost_usd,
+                    start_time, end_time, created_at
                 )
-                cursor.execute(_UPDATE_OBSERVATION, {**row, "id": cursor.lastrowid})
-                inserted_count += 1
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["api_key_id"],
+                    row["ip_address"],
+                    row["request_model"],
+                    row["target_model_id"],
+                    row["response_model"],
+                    row["total_tokens"],
+                    row["prompt_tokens"],
+                    row["completion_tokens"],
+                    row["usage_status"],
+                    row["cache_read_input_tokens"],
+                    row["cache_creation_input_tokens"],
+                    row["cache_usage_status"],
+                    row["auth_file_name"],
+                    row["auth_account_id"],
+                    row["estimated_cost_usd"],
+                    row["start_time"],
+                    row["end_time"],
+                    row["created_at"],
+                ),
+            )
+            cursor.execute(_UPDATE_OBSERVATION, {**row, "id": cursor.lastrowid})
+            inserted_count += 1
 
         return {
-            "count": len(normalized_rows),
+            "count": len(rows),
             "inserted_count": inserted_count,
             "skipped_count": skipped_count,
             "duplicate_count": skipped_count,

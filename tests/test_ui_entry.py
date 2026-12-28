@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import gevent
+from gevent.monkey import get_original
 from src.presentation.app_factory import create_flask_app
 from src.presentation.auth_controller import AuthenticationController
 from src.presentation.ui import UiController, render_ui
@@ -15,6 +17,59 @@ from src.presentation.web_controller import WebController
 
 
 class UiEntryTests(unittest.TestCase):
+    def test_slow_manifest_read_allows_other_requests_to_run(self):
+        self.app.add_url_rule("/settings", "test_ui", render_ui)
+        read = Path.read_text
+        ticks = []
+
+        def delayed(path, *args, **kwargs):
+            if path.name == "manifest.json":
+                get_original("time", "sleep")(0.1)
+            return read(path, *args, **kwargs)
+
+        timer = gevent.spawn_later(0.02, ticks.append, True)
+        try:
+            with patch.object(Path, "read_text", delayed):
+                self.assertEqual(200, self.client.get("/settings").status_code)
+                self.assertEqual([True], ticks)
+        finally:
+            timer.kill()
+
+    def test_static_file_reads_are_cooperative_and_keep_range_and_head_support(self):
+        with tempfile.TemporaryDirectory() as directory:
+            content = b"0123456789" * 10000
+            (Path(directory) / "asset.js").write_bytes(content)
+            self.app.static_folder = directory
+            get_ident = get_original("_thread", "get_ident")
+            hub = get_ident()
+            reads = []
+            handles = []
+
+            def tracked_open(path, mode):
+                self.assertNotEqual(hub, get_ident())
+                handle = open(path, mode)
+                handles.append(handle)
+                raw = handle.read
+
+                def read(size):
+                    reads.append(get_ident())
+                    return raw(size)
+
+                handle.read = read
+                return handle
+
+            with patch("werkzeug.utils.open", tracked_open, create=True):
+                with self.client.get("/static/asset.js") as response:
+                    self.assertEqual(content, response.data)
+                with self.client.get("/static/asset.js", headers={"Range": "bytes=7-100"}) as response:
+                    self.assertEqual(206, response.status_code)
+                    self.assertEqual(content[7:101], response.data)
+                with self.client.head("/static/asset.js") as response:
+                    self.assertEqual(b"", response.data)
+                    self.assertEqual(len(content), response.content_length)
+            self.assertTrue(reads and hub not in reads)
+            self.assertTrue(all(handle.closed for handle in handles))
+
     def setUp(self):
         self.app = create_flask_app()
         self.app.config["TESTING"] = True

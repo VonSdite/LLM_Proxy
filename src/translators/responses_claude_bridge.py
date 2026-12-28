@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from ..proxy_core.contracts import DownstreamChunk, StreamEvent
+from ..proxy_core.stream_text import accumulated_text, append_text_delta, finish_text_fields
 from ..proxy_core.usage import extract_canonical_usage, openai_usage_to_claude, safe_int
 from .annotation_utils import claude_citations_to_responses, responses_annotations_to_claude
 from .event_chunk_utils import build_json_event_chunk
@@ -469,7 +470,7 @@ def translate_openai_responses_stream_to_claude(
         if isinstance(value, str):
             outputs.extend(_ensure_claude_stream_block(state, "text", payload))
             if event_type.endswith("delta"):
-                state["active_block"]["text"] += value
+                append_text_delta(state["active_block"], "text", value)
                 outputs.append(
                     _claude_event(
                         "content_block_delta",
@@ -486,7 +487,7 @@ def translate_openai_responses_stream_to_claude(
         annotation = payload.get("annotation")
         if isinstance(annotation, dict):
             outputs.extend(_ensure_claude_stream_block(state, "text", payload))
-            text = str(state["active_block"].get("text") or "")
+            text = accumulated_text(state["active_block"], "text")
             citations = responses_annotations_to_claude([annotation], text)
             for citation in citations:
                 outputs.append(
@@ -510,7 +511,7 @@ def translate_openai_responses_stream_to_claude(
             key = str(payload.get("item_id") or payload.get("output_index") or "")
             reasoning = state.setdefault("pending_reasoning", {}).setdefault(key, {"text": ""})
             if event_type.endswith("delta"):
-                reasoning["text"] += value
+                append_text_delta(reasoning, "text", value)
             elif not reasoning["text"]:
                 reasoning["text"] = value
         return outputs
@@ -551,15 +552,14 @@ def translate_openai_responses_stream_to_claude(
                 active = state.get("active_block")
             if isinstance(active, dict):
                 is_done = event_type.endswith("done")
-                if is_done:
-                    complete_value = value or active["arguments"]
-                    if not active["arguments"]:
-                        active["arguments"] = complete_value
-                else:
-                    active["arguments"] += value
-                    complete_value = active["arguments"]
+                if not is_done:
+                    append_text_delta(active, "arguments", value)
+                elif not active["arguments"]:
+                    active["arguments"] = value
                 if active.get("custom") and is_done:
-                    partial_json = json.dumps({"input": complete_value}, ensure_ascii=False)
+                    partial_json = json.dumps(
+                        {"input": value or accumulated_text(active, "arguments")}, ensure_ascii=False
+                    )
                 else:
                     partial_json = value
                 should_emit = (not active.get("custom") and (not is_done or not active.get("emitted_arguments"))) or (
@@ -594,7 +594,7 @@ def translate_openai_responses_stream_to_claude(
                     item = {**pending_item, **done_item}
                     if not done_item.get("encrypted_content") and pending_item.get("encrypted_content"):
                         item["encrypted_content"] = pending_item["encrypted_content"]
-                text = str(reasoning.get("text") or "") if isinstance(reasoning, dict) else ""
+                text = accumulated_text(reasoning, "text") if isinstance(reasoning, dict) else ""
                 if text and not _responses_reasoning_text(item):
                     item = {**item, "summary": [{"type": "summary_text", "text": text}]}
             outputs.extend(_complete_responses_item_to_claude(state, item, payload))
@@ -684,7 +684,7 @@ def translate_claude_stream_to_openai_responses(
         if not isinstance(block_state, dict):
             return []
         if delta_type == "text_delta" and isinstance(delta.get("text"), str):
-            block_state["text"] += delta["text"]
+            append_text_delta(block_state, "text", delta["text"])
             outputs.append(
                 _responses_event(
                     state,
@@ -698,7 +698,7 @@ def translate_claude_stream_to_openai_responses(
                 )
             )
         elif delta_type == "citations_delta" and isinstance(delta.get("citation"), dict):
-            annotations = claude_citations_to_responses([delta["citation"]], block_state["text"])
+            annotations = claude_citations_to_responses([delta["citation"]], accumulated_text(block_state, "text"))
             block_state.setdefault("annotations", []).extend(annotations)
             for annotation in annotations:
                 outputs.append(
@@ -714,7 +714,7 @@ def translate_claude_stream_to_openai_responses(
                     )
                 )
         elif delta_type == "thinking_delta" and isinstance(delta.get("thinking"), str):
-            block_state["text"] += delta["thinking"]
+            append_text_delta(block_state, "text", delta["thinking"])
             outputs.append(
                 _responses_event(
                     state,
@@ -730,7 +730,7 @@ def translate_claude_stream_to_openai_responses(
         elif delta_type == "signature_delta" and isinstance(delta.get("signature"), str):
             block_state["encrypted_content"] = delta["signature"]
         elif delta_type == "input_json_delta" and isinstance(delta.get("partial_json"), str):
-            block_state["arguments"] += delta["partial_json"]
+            append_text_delta(block_state, "arguments", delta["partial_json"])
             if not block_state.get("custom"):
                 outputs.append(
                     _responses_event(
@@ -1874,7 +1874,7 @@ def _start_claude_responses_block(
         initial_text = str(block.get("text") or "")
         if not initial_text:
             return []
-        block_state["text"] += initial_text
+        append_text_delta(block_state, "text", initial_text)
         return [
             _responses_event(
                 state,
@@ -2007,6 +2007,7 @@ def _finish_claude_responses_block(state: dict[str, Any], block_index: int) -> l
     if not isinstance(block, dict) or block.get("finished"):
         return []
     block["finished"] = True
+    finish_text_fields(block)
     output_index = block["output_index"]
     outputs: list[DownstreamChunk] = []
     output_item: dict[str, Any]

@@ -21,6 +21,7 @@ from ..proxy_core.stream_frames import StreamEventTooLarge
 from ..services.api_key_service import ApiKeyRequestError
 from ..services.claude_proxy_service import CLAUDE_PROVIDER_NAME
 from ..services.codex_proxy_service import CODEX_PROVIDER_NAME
+from ..services.model_mapping_service import SelectedModelMappingTarget
 from ..services.proxy_service import ProxyErrorInfo
 from ..services.request_observation import RequestObservation
 from ..utils import resolve_client_ip
@@ -166,9 +167,9 @@ class ModelMappingServiceLike(Protocol):
 
     def has_mapping(self, mapping_id: str) -> bool: ...
 
-    def is_safe_desensitization_enabled(self, mapping_id: str) -> bool: ...
-
-    def acquire_target(self, mapping_id: str, excluded_target_ids: Iterable[str] = ()) -> Any: ...
+    def acquire_target(
+        self, mapping_id: str, excluded_target_ids: Iterable[str] = ()
+    ) -> SelectedModelMappingTarget: ...
 
     def record_success(self, selection: Any) -> None: ...
 
@@ -554,34 +555,6 @@ class ProxyController:
         response.response = ClosingIterator(stream(), close_body)
         return True
 
-    def _list_available_model_names(self, *, visible_provider_models_only: bool = False) -> tuple[str, ...]:
-        provider_list_method = self._provider_manager.list_model_names
-        if visible_provider_models_only:
-            visible_list_method = getattr(self._provider_manager, "list_visible_model_names", None)
-            if callable(visible_list_method):
-                provider_list_method = visible_list_method
-        provider_models = list(provider_list_method())
-        codex_models: list[str] = []
-        if self._codex_proxy_service is not None:
-            try:
-                codex_models = list(self._codex_proxy_service.list_model_names())
-                codex_models.extend(self._codex_proxy_service.list_image_model_names())
-            except Exception as exc:
-                self._logger.warning("Codex model list skipped: error=%s", exc)
-        claude_models: list[str] = []
-        if self._claude_proxy_service is not None:
-            try:
-                claude_models = list(self._claude_proxy_service.list_model_names())
-            except Exception as exc:
-                self._logger.warning("Claude model list skipped: error=%s", exc)
-        mapping_models: list[str] = []
-        if self._model_mapping_service is not None:
-            try:
-                mapping_models = list(self._model_mapping_service.list_mapping_ids())
-            except Exception as exc:
-                self._logger.warning("Model mapping list skipped: error=%s", exc)
-        return tuple(sorted(dict.fromkeys([*provider_models, *codex_models, *claude_models, *mapping_models])))
-
     def chat_completions(self) -> ResponseReturnValue:
         return self._proxy_completion_request(
             route_name="chat_completions",
@@ -692,7 +665,8 @@ class ProxyController:
                     target_format=target_format,
                 )
 
-            available_model_names = tuple(sorted(dict.fromkeys([*self._list_available_model_names(), model_name])))
+            # 已确认图片模型或映射存在，权限交集只需要本次请求的模型。
+            available_model_names = (model_name,)
             if user is not None and not self._user_service.can_user_access_model(
                 user,
                 model_name,
@@ -965,7 +939,8 @@ class ProxyController:
                     error_format=resolved_error_format,
                 )
 
-            available_model_names = self._list_available_model_names()
+            # 路由已确认该模型存在，避免每次推理都枚举 OAuth 目录和全部映射。
+            available_model_names = (model_name,)
             if user is not None and not self._user_service.can_user_access_model(
                 user,
                 model_name,
@@ -1282,25 +1257,10 @@ class ProxyController:
             if denial_response is not None:
                 return denial_response
 
-            model_names = list(self._list_available_model_names(visible_provider_models_only=True))
-            if user is not None:
-                allowed_models = set(
-                    self._user_service.get_accessible_models_for_user(
-                        user,
-                        available_models=model_names,
-                    )
-                )
-                model_names = [model_name for model_name in model_names if model_name in allowed_models]
-            if self._is_api_key_required():
-                allowed_models = set(
-                    self._api_key_service.get_accessible_models_for_api_key(
-                        api_key,
-                        available_models=model_names,
-                    )
-                )
-                model_names = [model_name for model_name in model_names if model_name in allowed_models]
-
-            data = []
+            visible_models = getattr(self._provider_manager, "list_visible_model_names", None)
+            provider_models = (
+                visible_models() if callable(visible_models) else self._provider_manager.list_model_names()
+            )
             codex_model_names = set()
             codex_image_model_names = set()
             if self._codex_proxy_service is not None:
@@ -1325,6 +1285,29 @@ class ProxyController:
                         image_mapping_model_names = set(list_image_mapping_ids())
                 except Exception as exc:
                     self._logger.warning("Model mapping list skipped: error=%s", exc)
+            model_names = sorted(
+                set(provider_models).union(
+                    codex_model_names, codex_image_model_names, claude_model_names, mapping_model_names
+                )
+            )
+            if user is not None:
+                allowed_models = set(
+                    self._user_service.get_accessible_models_for_user(
+                        user,
+                        available_models=model_names,
+                    )
+                )
+                model_names = [model_name for model_name in model_names if model_name in allowed_models]
+            if self._is_api_key_required():
+                allowed_models = set(
+                    self._api_key_service.get_accessible_models_for_api_key(
+                        api_key,
+                        available_models=model_names,
+                    )
+                )
+                model_names = [model_name for model_name in model_names if model_name in allowed_models]
+
+            data = []
             for model_key in model_names:
                 if model_key in mapping_model_names:
                     target_formats = [
@@ -1440,7 +1423,7 @@ class ProxyController:
             )
             return None, failure.status_code, failure
 
-        force_desensitization = self._model_mapping_service.is_safe_desensitization_enabled(mapping_id)
+        force_desensitization = False
         excluded_targets: set[str] = set()
         last_failure: ProxyErrorInfo | None = None
         while True:
@@ -1462,7 +1445,8 @@ class ProxyController:
                 return None, failure.status_code, failure
 
             target_model_id = selection.target_model_id
-            if getattr(selection, "is_fallback", False) and target_model_id in excluded_targets:
+            force_desensitization |= selection.safe_desensitization_enabled
+            if selection.is_fallback and target_model_id in excluded_targets:
                 if last_failure is not None:
                     return None, last_failure.status_code, last_failure
                 failure = ProxyErrorInfo(
@@ -1567,7 +1551,7 @@ class ProxyController:
             )
             return None, failure.status_code, failure
 
-        force_desensitization = self._model_mapping_service.is_safe_desensitization_enabled(mapping_id)
+        force_desensitization = False
         excluded_targets: set[str] = set()
         last_failure: ProxyErrorInfo | None = None
         while True:
@@ -1589,7 +1573,9 @@ class ProxyController:
                 return None, failure.status_code, failure
 
             target_model_id = selection.target_model_id
-            if getattr(selection, "is_fallback", False) and target_model_id in excluded_targets:
+            # 目标和脱敏策略来自同一快照，重试只允许加强本次请求已启用的保护。
+            force_desensitization |= selection.safe_desensitization_enabled
+            if selection.is_fallback and target_model_id in excluded_targets:
                 if last_failure is not None:
                     return None, last_failure.status_code, last_failure
                 failure = ProxyErrorInfo(

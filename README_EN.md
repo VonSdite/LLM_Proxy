@@ -45,7 +45,7 @@
 | **📊 Usage observability** | Request logs show the image model, quality, and dimensions for in-chat image calls. Inspect request trends, tokens, cache hits, upstream success rates, first-token latency, TPS, and costs, with 5-minute, hourly, or daily trend intervals available according to the date range. Filter request, mapped, and response models independently, use adaptive column widths in statistics tables, and export Excel files or migration data. |
 | **🧩 Extensions and Agent integration** | Customize headers, requests, responses, and model discovery with Hooks. Extend the admin interface with registered pages and controlled Python actions. Manage local or SSH-based Claude, Codex, opencode, and Hermes configurations. |
 
-The Provider editor also includes model discovery, availability checks, first-token latency measurements, and TPS tests.
+The Provider editor supports model discovery, availability checks, first-token latency measurements, and TPS tests. Built-in discovery applies a deadline per candidate endpoint. [Model tests](docs/user-guide.md#3-provider-模型测试) apply a deadline per attempt.
 
 ## 🖥️ Admin Interface
 

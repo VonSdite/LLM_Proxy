@@ -11,6 +11,7 @@ import secrets
 import socket
 import time
 from copy import deepcopy
+from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -26,6 +27,7 @@ from ..external.agent_config_transport import (
     public_proxy_url,
 )
 from ..repositories.agent_config_repository import AgentConfigRepository
+from ..utils.blocking_io import run_blocking
 from .agent_config_documents import (
     MISSING,
     MODEL_LIMIT_PRESETS,
@@ -82,6 +84,7 @@ class AgentConfigService:
         self.state.setdefault("claudeEnvCleanup", {})
         self.lock = RLock()
         self.sessions = {}
+        self._connecting = {}
         self.credentials = {}
         self.previews = {}
         self.worker = None
@@ -106,7 +109,7 @@ class AgentConfigService:
             return raw
         pending = self.state["claudeEnvCleanup"].get(key, {})
         try:
-            return remove_pending(raw, pending.get("keys", []))
+            return run_blocking(remove_pending, raw, pending["keys"]) if pending.get("keys") else raw
         except ValueError:
             # 外部损坏的文件仍可在原文编辑器中修复；后台清理等待有效内容。
             return raw
@@ -139,7 +142,7 @@ class AgentConfigService:
                         if files is None:
                             continue
                         before = files.read(path)
-                        after = remove_pending(before, entry["keys"])
+                        after = run_blocking(remove_pending, before, entry["keys"])
                         if before != after:
                             mode = files.mode(path)
                             if files.read(path) != before:
@@ -174,6 +177,7 @@ class AgentConfigService:
             self.worker.kill()
             self.worker = None
         with self.lock:
+            self._connecting.clear()
             for session in self.sessions.values():
                 session["files"].close()
             self.sessions.clear()
@@ -270,9 +274,7 @@ class AgentConfigService:
             next_state["machines"][machine_id] = machine
             self.repository.save(next_state)
             self.state = next_state
-            for key in list(self.sessions):
-                if key[1] == machine_id:
-                    self.sessions.pop(key)["files"].close()
+            self._disconnect_machine(machine_id)
             if identity_changed:
                 for key in list(self.credentials):
                     if key[1] == machine_id:
@@ -305,14 +307,23 @@ class AgentConfigService:
             next_state["paths"].pop(machine_id, None)
             self.repository.save(next_state)
             self.state = next_state
-            for key in list(self.sessions):
-                if key[1] == machine_id:
-                    self.sessions.pop(key)["files"].close()
+            self._disconnect_machine(machine_id)
             for key in list(self.credentials):
                 if key[1] == machine_id:
                     self.credentials.pop(key)
 
+    def _disconnect_machine(self, machine_id):
+        """修改或删除机器时，同时使各浏览器尚未完成的握手失效。"""
+        for key in list(self._connecting):
+            if key[1] == machine_id:
+                self._connecting.pop(key)
+        for key in list(self.sessions):
+            if key[1] == machine_id:
+                self.sessions.pop(key)["files"].close()
+
     def connect(self, owner, machine_id, payload):
+        key = (owner, machine_id)
+        attempt = object()
         with self.lock:
             self._expire()
             machine = self._machine(machine_id)
@@ -324,6 +335,11 @@ class AgentConfigService:
             if machine.get("authMode") == "key":
                 password = ""
             proxy_url = str(payload.get("proxyUrl") or credentials.get("proxy_url") or machine["proxy"]["url"])
+            self._connecting[key] = attempt
+
+        # 远端 SSH 握手不占用全局配置锁。重连、断开或机器变更后丢弃旧连接。
+        files = None
+        try:
             try:
                 files, fingerprint = connect_ssh(
                     machine, password, proxy_url, str(payload.get("trustFingerprint") or "")
@@ -338,33 +354,39 @@ class AgentConfigService:
                 raise AgentConfigError("SSH 主机密钥与 known_hosts 不一致", "host_key_changed", 409) from exc
             except (OSError, paramiko.SSHException, EOFError) as exc:
                 raise AgentConfigError("SSH 连接失败，请检查主机、端口和代理设置", "connection_failed", 502) from exc
-            if machine.get("fingerprint") != fingerprint:
-                next_state = deepcopy(self.state)
-                next_state["machines"][machine_id]["fingerprint"] = fingerprint
-                try:
+            with self.lock:
+                if self._connecting.get(key) is not attempt:
+                    raise AgentConfigError("此连接请求已失效，请重新连接", "disconnected", 409)
+                current = self._machine(machine_id)
+                if current.get("fingerprint") and current["fingerprint"] != fingerprint:
+                    raise AgentConfigError("SSH 主机指纹与登记值不一致", "host_key_changed", 409)
+                if not current.get("fingerprint"):
+                    next_state = deepcopy(self.state)
+                    next_state["machines"][machine_id]["fingerprint"] = fingerprint
                     self.repository.save(next_state)
+                    self.state = next_state
+                self.sessions[key] = {"files": files, "id": secrets.token_hex(16), "touched": time.monotonic()}
+                files = None
+                self.credentials[key] = {
+                    "password": password,
+                    "proxy_url": proxy_url,
+                    "touched": time.monotonic(),
+                }
+                try:
+                    return self.snapshot(owner, machine_id)
                 except BaseException:
-                    files.close()
+                    self.disconnect(owner, machine_id)
                     raise
-                self.state = next_state
-            self.sessions[(owner, machine_id)] = {
-                "files": files,
-                "id": secrets.token_hex(16),
-                "touched": time.monotonic(),
-            }
-            self.credentials[(owner, machine_id)] = {
-                "password": password,
-                "proxy_url": proxy_url,
-                "touched": time.monotonic(),
-            }
-            try:
-                return self.snapshot(owner, machine_id)
-            except BaseException:
-                self.disconnect(owner, machine_id)
-                raise
+        finally:
+            with self.lock:
+                if self._connecting.get(key) is attempt:
+                    self._connecting.pop(key)
+            if files is not None:
+                files.close()
 
     def disconnect(self, owner, machine_id):
         with self.lock:
+            self._connecting.pop((owner, machine_id), None)
             session = self.sessions.pop((owner, machine_id), None)
             if session:
                 session["files"].close()
@@ -390,14 +412,16 @@ class AgentConfigService:
         path_module = os.path if files.local else posixpath
         paths = self.extensions.paths(files, path_module)
         overrides = self.state["paths"].get(machine_id, {}) if overrides is None else overrides
+        # 每次读取重新解析路径，同一快照中的公共目录只发起一次 SFTP 查询。
+        resolve = cache(files.resolve)
         result = {}
         for target, path in paths.items():
             override = overrides.get(target, "")
             result[target] = {
-                "defaultPath": files.resolve(path),
-                "path": files.resolve(override or path),
+                "defaultPath": resolve(path),
+                "path": resolve(override or path),
                 "customPath": override,
-                "defaultDirectory": files.resolve(path_module.dirname(path)),
+                "defaultDirectory": resolve(path_module.dirname(path)),
             }
         return result
 
@@ -413,7 +437,10 @@ class AgentConfigService:
     def bootstrap(self, owner, origin):
         with self.lock:
             models = self._catalog()
-            prefixes = sorted({model.partition("/")[0] if "/" in model else "main" for model in models})
+            by_provider = {}
+            for model in models:
+                prefix = model.partition("/")[0] if "/" in model else "main"
+                by_provider.setdefault(prefix, []).append({"id": model})
             providers = [
                 {
                     "id": prefix,
@@ -423,13 +450,9 @@ class AgentConfigService:
                     "apiKey": "",
                     "codexWireApi": "responses",
                     "opencodeNpm": "@ai-sdk/openai-compatible",
-                    "models": [
-                        {"id": model}
-                        for model in models
-                        if (model.partition("/")[0] if "/" in model else "main") == prefix
-                    ],
+                    "models": by_provider[prefix],
                 }
-                for prefix in prefixes
+                for prefix in sorted(by_provider)
             ]
             addresses = {"127.0.0.1"}
             try:
@@ -476,7 +499,7 @@ class AgentConfigService:
                 error = ""
                 try:
                     raw = self._logical_file(target, self._ownership_key(machine_id, info["path"]), raw)
-                    managed = self.extensions.visible(target, self.extensions.parse(target, _text(raw)))
+                    managed = run_blocking(self._read_managed_fields, target, raw)
                 except ValueError as exc:
                     managed, error = {}, str(exc)
                 result[target] = {
@@ -499,6 +522,10 @@ class AgentConfigService:
                 except OSError:
                     pass
             return {"machine": machine, "files": result}
+
+    def _read_managed_fields(self, target, raw):
+        """将配置解析和表单字段提取合并成一次原生线程任务。"""
+        return self.extensions.visible(target, self.extensions.parse(target, _text(raw)))
 
     def set_path(self, owner, machine_id, payload):
         with self.lock:
@@ -634,7 +661,7 @@ class AgentConfigService:
                     if not isinstance(content, str) or len(content.encode()) > 2 * 1024 * 1024:
                         raise AgentConfigError("配置文件内容无效或超过 2 MiB")
                     content = content.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-                    self.extensions.parse(target, content)
+                    run_blocking(self.extensions.parse, target, content)
                     after = (content.rstrip() + "\n").encode()
                     updates = ownership
                     rows.append(
@@ -647,7 +674,7 @@ class AgentConfigService:
                         }
                     )
                 else:
-                    data = self.extensions.parse(target, _text(before))
+                    data = run_blocking(self.extensions.parse, target, _text(before))
                     fields = desired[target]
                     edits = dict(fields)
                     for old in ownership:
@@ -700,7 +727,11 @@ class AgentConfigService:
                             and (at_path(data, path) != value or type(at_path(data, path)) is not type(value))
                         )
                     }
-                    after = self.extensions.edit(target, text, actual_edits).encode() if actual_edits else before
+                    after = (
+                        run_blocking(self.extensions.edit, target, text, actual_edits).encode()
+                        if actual_edits
+                        else before
+                    )
                     updates = [
                         {"path": list(path), "hash": value_hash(value)}
                         for path, value in fields.items()
@@ -780,7 +811,7 @@ class AgentConfigService:
                     if entry["target"] == "claude":
                         key = entry["ownershipKey"]
                         pending = self.state["claudeEnvCleanup"].get(key, {})
-                        written, keys = stage_unset(entry["diskBefore"], written, pending.get("keys", []))
+                        written, keys = run_blocking(stage_unset, entry["diskBefore"], written, pending.get("keys", []))
                         if len(written) > 2 * 1024 * 1024:
                             raise AgentConfigError("生成的配置文件超过 2 MiB 限制")
                         if keys:

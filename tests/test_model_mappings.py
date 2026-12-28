@@ -2,7 +2,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -281,6 +281,48 @@ class ModelMappingServiceTests(unittest.TestCase):
         self.codex_service.catalog_ids = ("gpt_text",)
         self.assertEqual(("public_model",), self.service.list_mapping_ids())
 
+    def test_routing_reads_only_the_requested_mapping_and_skips_provider_names(self) -> None:
+        self.service.create_mapping(self._mapping_payload())
+        self.service.create_mapping(self._mapping_payload("other_model"))
+        with patch.object(self.repository, "_get_connection", side_effect=AssertionError("Unexpected DB access")):
+            self.assertFalse(self.service.has_mapping("alpha/fast"))
+        with patch.object(self.repository, "list_mappings", side_effect=AssertionError("Full mapping scan")):
+            self.assertTrue(self.service.has_mapping("public_model"))
+            self.assertFalse(self.service.has_mapping("unknown"))
+            self.assertEqual(("other_model", "public_model"), self.service.list_mapping_ids())
+            with (
+                patch.object(self.codex_service, "list_model_names") as codex,
+                patch.object(self.claude_service, "list_model_names") as claude,
+            ):
+                selected = self.service.acquire_target("public_model")
+                codex.assert_not_called()
+                claude.assert_not_called()
+            self.service.record_success(selected)
+            self.assertEqual("alpha/fast", self.service.get_mapping("public_model")["current_target_model_id"])
+
+    def test_admin_list_reads_a_single_snapshot_and_keeps_runtime_per_mapping(self) -> None:
+        for name in ("first", "second", "third"):
+            self.service.create_mapping(self._mapping_payload(name))
+        self.service.record_failure(
+            self.service.acquire_target("first"), status_code=404, error_type="missing", error_message="not found"
+        )
+        self.service.acquire_target("second")
+        factory = self.repository._get_connection
+        queries = []
+
+        @contextmanager
+        def traced_connection():
+            with factory() as connection:
+                connection.set_trace_callback(queries.append)
+                yield connection
+
+        with patch.object(self.repository, "_get_connection", traced_connection):
+            mappings = self.service.list_mappings()
+        self.assertEqual(["auto_disabled", "available", "available"], [m["targets"][0]["status"] for m in mappings])
+        self.assertEqual([None, "alpha/fast", None], [m["current_target_model_id"] for m in mappings])
+        self.assertEqual(1, queries.count("BEGIN"))
+        self.assertLessEqual(sum(query.lstrip().startswith("SELECT") for query in queries), 4)
+
     def test_mapping_level_disable_and_reorder_persist(self) -> None:
         self.service.create_mapping(self._mapping_payload("enabled_a"))
         disabled_payload = self._mapping_payload("disabled_a")
@@ -316,6 +358,7 @@ class ModelMappingServiceTests(unittest.TestCase):
         created = self.service.create_mapping(payload)
         self.assertTrue(created["safe_desensitization_enabled"])
         self.assertTrue(self.service.is_safe_desensitization_enabled("desensitized"))
+        self.assertTrue(self.service.acquire_target("desensitized").safe_desensitization_enabled)
 
         plain = self.service.create_mapping(self._mapping_payload("plain"))
         self.assertFalse(plain["safe_desensitization_enabled"])

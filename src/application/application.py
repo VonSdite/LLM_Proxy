@@ -476,6 +476,8 @@ class Application:
         """关闭后台服务并排空应用持有的记录与日志资源。"""
         if hasattr(self, "_listener_runtime"):
             self._listener_runtime.close()
+        if hasattr(self, "_codex_oauth_service"):
+            self._codex_oauth_service.close()
         if hasattr(self, "_admin_extension_manager"):
             self._admin_extension_manager.close()
         if hasattr(self, "_agent_config_service"):

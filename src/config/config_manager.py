@@ -76,7 +76,7 @@ class ConfigManager:
         directory = str(self.get("llm_recording.directory", "") or "").strip()
         if directory:
             return directory
-        return str((self._root_path / "data/llm-records").resolve())
+        return str(self._root_path / "data/llm-records")
 
     def get_oauth_proxy(self) -> str | None:
         if self.get_oauth_proxy_mode() != PROXY_MODE_CUSTOM:
@@ -177,10 +177,10 @@ class ConfigManager:
                 dir=config_path.parent,
                 delete=False,
             ) as temp_file:
+                temp_file_path = temp_file.name
                 yaml.safe_dump(config, temp_file, allow_unicode=True, sort_keys=False)
                 temp_file.flush()
                 os.fsync(temp_file.fileno())
-                temp_file_path = temp_file.name
 
             os.replace(temp_file_path, config_path)
         finally:

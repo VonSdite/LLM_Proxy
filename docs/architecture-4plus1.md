@@ -84,6 +84,7 @@ downstream request
   -> data-plane CORS preflight / response headers
   -> controller
   -> model mapping / provider / OAuth route lookup
+  -> check the resolved model against user and API key permissions
   -> optional model mapping strategy target selection
   -> resolve route model key to upstream model id
   -> strip downstream Authorization from upstream headers
@@ -253,6 +254,8 @@ decoder
   - 自定义映射 ID 的路由优先级高于 Provider、Codex OAuth 和 Claude OAuth；同名 OAuth 模型由自定义映射接管
 - `ModelMappingRepository`
   - 在 SQLite 中事务持久化映射定义、选择策略、目标配置、目标运行状态和当前目标
+  - 模型存在性按主键查询，权限目录仅读取映射 ID。单条路由和管理列表在一次读事务中读取定义、目标与运行状态，列表查询次数与映射数量无关
+  - `SelectedModelMappingTarget` 携带同一快照中的目标和映射级脱敏开关。请求回退到其他目标时，已生效的映射级保护持续到请求结束
 - `OAuthController`
   - 暴露 Codex / Claude OAuth 登录、回调提交、认证文件列表、启停、JSON/ZIP 导入、ZIP 导出、归档删除与 Codex 配额刷新接口
   - 暴露 Codex 文本模型、图片模型、默认图片模型和添加内置模型目录接口
@@ -325,8 +328,8 @@ decoder
   - 缺少 `message_stop` 的 EOF 按未完成流处理
   - 客户端取消会关闭上游响应；下游已提交时记录带 `usage_status` 的请求统计，认证文件成功或失败状态保持不变
 - `ProviderManager`
-  - 加载 provider 配置
-  - 维护 `provider/model -> provider` 映射
+  - 在独立容器中构建 `provider/model -> provider`、只读视图和排序后的模型目录。全部 Provider 构建成功后一次发布注册表，构建期间和失败时保留当前注册表
+  - 数据面直接使用已解析的单个模型校验权限。模型列表请求按来源读取目录，生成同一份名称和协议元数据。映射 ID 语法排除含斜杠的 Provider 模型名，这类请求跳过映射查询
 - `AuthGroupManager`
   - 加载 `auth_groups`
   - 选择 `auth_entry`
@@ -334,6 +337,7 @@ decoder
   - 维护进程内 inflight、待派发请求配额预留和组级选择游标；实际派发后转为持久化计数，提前结束或协程取消时释放占用；运行时重载保留在途计数和预留，进程重启清空
   - 该游标在 `least_inflight` 中用于同负载轮转，在 `sticky_failover` 中表示当前粘滞 entry
   - 持久化冷却、禁用与配额运行态
+  - 组摘要在同一读快照批量取得状态与用量。无周期限额的组只按运行状态和在途数量选择凭据。每次更新请求次数或 Token 用量时，分钟桶和日桶在同一事务内提交
 - `ProxyService`
   - 组装整条代理链路
   - 根据当前请求所处接口选择 translator 和 encoder
@@ -849,6 +853,7 @@ Codex / Claude OAuth 流分别以 `response.completed` / `response.done` 和 `me
 - 与 `app.log`、`access.log` 分离
 - `ProxyTraceLogger` 在格式化下游请求、上游请求、上游响应和下游响应时，忽略头名大小写，将认证、API Key、Cookie、Token 类 HTTP 头的完整值替换为 `[REDACTED]`。当前 `auth_groups` 配置中全部条目的头名也纳入屏蔽范围，包含停用条目；每次写入读取当前配置，无额外运行时缓存。
 - 屏蔽作用于日志副本，实际转发报文与普通诊断头保留原值。URL 查询参数和正文仍可能包含敏感信息。
+- Provider 流式响应在上游和下游各保留最多 1 MiB 调试正文，超过时追加一次 `[Stream trace truncated]`。该缓冲独立于转发、统计和训练记录。
 - 采用相同的滚动策略：
   - `RotatingLogHandler`，继承 `RotatingFileHandler`，使用 UTF-8 和 LF
   - `maxBytes = 10 MiB`
@@ -866,11 +871,12 @@ Codex / Claude OAuth 流分别以 `response.completed` / `response.done` 和 `me
 
 ```mermaid
 flowchart LR
-    Request[并发客户端请求] --> Snapshot[请求级有界输入与目录快照]
+    Request[并发客户端请求] --> Prepare[通用原生线程池解析路径并复制有界输入]
+    Prepare --> Snapshot[请求级有界输入与目录快照]
     Upstream[Provider / Codex / Claude 实际上游调用] --> Models[实际请求与响应模型]
     Models --> Snapshot
     Downstream[最终下游字节] --> Capture[请求级有界输出采集]
-    Snapshot --> Queue[原生可重入锁保护的有界队列<br/>256 条及 64 MiB]
+    Snapshot --> Queue[有界原生队列，最多 256 条且合计 64 MiB]
     Capture --> Queue
     Queue --> Writer[单个专用原生写入线程]
     Writer --> Parse[三种下游协议聚合与完整性标记]
@@ -940,6 +946,8 @@ provider editor form snapshot
 - Provider 编辑页的 `model_list` 采用表格编辑，并以当前前端行状态作为唯一数据源
 - Provider 编辑页通过行内和表头可见性按钮维护 `hidden_model_list`；该字段只收窄下游 `GET /v1/models`，不改变运行时模型注册、请求路由、模型测试、权限目录或模型映射候选
 - 拉取模型只应用 `fetch_models`；Hook 返回 `None` 时使用内置端点探测
+- 内置模型发现按候选地址设置 gevent 总时限，默认 10 秒。模型测试按每次上游尝试设置总时限，默认 1200 秒。两者优先使用表单的 `timeout_seconds`，重试退避独立计时
+- 模型测试与代理共用 `iter_stream_bytes`，未分块 HTTP 响应按可用字节增量交给解码器，协议终止事件结束读取
 - 测试模型只应用 request-side hook：
   - `header_hook`
   - `request_guard`
@@ -963,7 +971,7 @@ provider editor form snapshot
 - 如果上游成功但未返回 usage：
   - `available = true`
   - `tps = null`
-- 批量测试会先锁定本次选中的目标行，再按顺序逐条请求
+- 批量测试按选中时的行顺序逐条请求，仅锁定正在测试的模型。移除等待行后，队列跳过该行
 - 每一条测试结果一返回就立即回填到对应表格行
 - 批量测试属于当前页面会话内行为；页面刷新或离开后，尚未开始的后续测试不会继续执行
 
@@ -1225,8 +1233,8 @@ API Key 管理页始终提供顶层 `API Key` 导航项。`api_keys.enabled` 默
   - Chat 白名单开启时，未登记 IP 或 whitelist_access_enabled=0 返回 ip_not_whitelisted
   - API Key 管理开启时，已登记用户与 key 的模型权限都必须允许请求模型，`/v1/models` 只返回两者交集
 - 请求限速：
-  - `ApiKeyService` 使用实例级 gevent `RLock` 保护 key ID 到在途数量的内存映射，更新后的限制在下一次准入时读取
-  - `ApiKeyRepository.reserve_request()` 在 SQLite `BEGIN IMMEDIATE` 事务内检查分钟与每日配额并同步递增；每个 key 只保留最近两个周期的计数
+  - `ApiKeyService` 按 key ID 使用协作锁保护准入和归还。其他 key 的并发名额归还可独立完成，活跃操作与释放回调持有对应锁
+  - `ApiKeyRepository.reserve_request()` 在 SQLite `BEGIN IMMEDIATE` 事务内读取启用状态和限额，结合当前在途数量检查并发、分钟与每日配额。准入成功时同步递增自然分钟和自然日两个周期的计数
   - 周期使用服务器本地自然分钟与自然日，重启和修改限制保留当前周期计数；并发状态随进程重启释放，适用单进程部署
   - 通过鉴权、模型与权限检查后，每个客户端推理请求准入一次；跨模型共享限制，上游失败计入，Provider、OAuth 和模型映射内部重试不重复计数
   - 鉴权或准入失败不消耗次数，`/v1/models` 查询不进入限速；累计 Token 用量继续由完成回调记录
@@ -1295,21 +1303,24 @@ HTTP 请求协程和 Hub 在服务线程中运行。上游 HTTP、客户端连�
 - 五个 Repository 的数据库入口使用 `database_operation`，同一任务内完成连接创建、SQL、结果读取、提交或回滚和连接关闭。
 - SQLite 使用 WAL 和默认同步策略。连接工厂的写锁在协程侧串行提交写任务，读任务独立提交到原生线程池。
 - 请求日志、日聚合统计及 API Key 累计用量保持同事务提交，仓储成功返回时提交已经完成。
-- 调用协程取消时，等待已提交的原生任务收尾后再释放写锁。
-- Auth Group 的选择、派发记账、完成状态和管理操作使用实例级协作锁；模型映射的复合选择与更新使用独立的实例锁。
-- 用户 IP 缓存的首次查询和填充共用缓存锁，用户变更后的失效操作与正在执行的填充互斥。
+- 调用协程取消时，等待已提交的原生任务收尾后再释放写锁。等待期间重复收到 `GreenletExit` 或 gevent `Timeout` 时继续等待原任务，结束后传播初始中断。
+- Auth Group 的选择、派发记账、完成状态和管理操作使用实例级协作锁。未选用凭据池的 Provider 跳过派发与结算锁。模型映射的复合选择与更新使用独立的实例锁。
+- 用户 IP 缓存按最近使用顺序保留最多 4096 个地址，包含未登记地址的查询结果。相同 IP 的首次查询、填充和失效共用协作锁，其他地址可独立查询。用户与 API Key 在数据面只解析已存权限，管理端按目录过滤并计算展示数量。
 - YAML 加载、原子写入和 `fsync` 在原生线程执行；Provider、Auth Group 和系统设置共用配置实例的写锁，覆盖读取快照、修改、保存和运行时重载，配置快照在调用线程更新。
 - `oauth_file_io` 将 Codex / Claude 状态文件、模型目录的完整读改写提交到原生线程；服务实例的文件锁在调用协程侧串行准入，等待者不占用原生工作线程。JSON 写入采用同目录临时文件与原子替换，保留已有文件权限；认证文件读取、目录扫描、元数据与归档访问同样通过原生线程执行。
+- Codex 凭据准备、令牌刷新和配额查询各按账号互斥，Claude 令牌刷新按认证文件互斥。内置服务使用 gevent 协作锁，未替换 `threading` 的宿主在竞争时执行非阻塞获取和协作等待。正常关闭时先停止 HTTP 处理，再取消 Codex 定期刷新与延迟刷新任务。
 - Hook 路径与签名检查、源码读取通过原生线程执行；Hook 缓存加载与清理使用实例协作锁。模块执行和 Hook 回调在请求协程中执行。
 - 内置服务在请求协程中通过共享信号量控制出站脱敏，Provider、Codex OAuth 和 Claude OAuth 共用一个扫描名额。请求体扫描通过 `run_blocking()` 在通用原生线程池执行，等待名额的请求不占用线程。扫描后释放名额，请求级占位符映射随响应迭代使用，按占位符匹配后查表恢复。
 - 代理时限、下游断开与事件大小超限独立于模型故障。提交后的中断通过完成回调保留已知用量和 Codex 账号，映射仅记录实际目标，不触发重试、目标冷却或故障恢复。提交后的本地限制错误由 `RequestObservation` 统一编码为当前下游协议的错误事件。
 - WSGI 关闭默认同步访问日志，错误转交应用日志。监听器每秒汇总过载拒绝数量并检查 Hub 调度延迟，延迟达到一秒时在调度恢复后记录活动模型请求、连接和线程池负载。
 - SSE 和 NDJSON 解码按字节增量识别分隔符，密集分片和事件定期让出调度。单事件默认最多 16 MiB，协议终止标记结束上游读取。上游统计与协议转换共用一次事件解码。独立观察原始字节流和下游统计时使用 1 MiB 的单事件观察缓冲，超限时跳至下一条完整事件。
 - 运行日志使用独立的 `ThreadPool(1)` 消费原生队列，文件输出和控制台等待占用该专用线程。队列容量状态使用原生可重入锁。
-- LLM 数据记录使用另一组独立的 `ThreadPool(1)`、有界原生队列和目录写入状态；请求侧只执行有界快照与入队，协议聚合、哈希、JSON 序列化、提示词原子替换、JSONL 写入和分片 fsync 均在该专用线程执行。
+- LLM 记录目录解析和有界输入复制在通用线程池完成。请求协程追加有界输出并入队，独立的 `ThreadPool(1)` 负责协议聚合、哈希、JSON 序列化、提示词原子替换、JSONL 写入和分片 fsync。
+- `proxy_core.stream_text` 为协议翻译、非流式聚合和 LLM 记录提供增量文本缓冲。聚合时按实际收到的序号存放工具、正文和摘要块，在输出时按序号排列。Claude 计费字段的请求体序列化与计算使用通用线程池。
 - LLM 采集状态的原生可重入锁仅协调共享状态；丢弃或写入失败日志在释放采集锁后输出，日志 handler 锁与采集锁之间没有采集侧持锁调用日志的依赖。
 - LLM 记录目录校验通过 `run_blocking()` 在通用原生 I/O 线程执行，配置写锁覆盖校验与配置提交。
-- 模板首次加载、静态文件访问和自定义 Hook 的文件或第三方库调用仍由对应组件执行；Hook 实现负责使用协作 I/O 或显式的阻塞任务边界。
+- 页面入口的清单校验、模板加载和内置静态资源读取使用通用线程池。外部 WSGI 宿主提供 `wsgi.file_wrapper` 时使用该宿主的文件发送方式。自定义 Hook 负责在回调中使用协作 I/O 或显式的阻塞任务边界。
+- 请求明细分页和统计迁移导出各使用单个读快照，统计包导入在一个事务中逐行校验和写入。Excel 的查询、行格式化与分批压缩在同一原生线程中完成。
 
 ```mermaid
 flowchart LR
@@ -1329,6 +1340,9 @@ flowchart LR
     Workers --> YAML[Config YAML / fsync]
     Workers --> OAuthFiles[OAuth JSON snapshots / atomic replacement / archives]
     Workers --> HookFiles[Hook signatures / source reads]
+    Workers --> AdminFiles[UI assets / Agent config parsing / XLSX generation]
+    Workers --> RequestWork[Bounded input snapshots / Claude body processing]
+    Frames --> Text[Incremental text and indexed stream parts]
     Workers -->|result / exception| Hub
     Hub -->|nonblocking enqueue| Queue[Bounded runtime log queue]
     Queue --> Logger[Dedicated native log worker]
@@ -1381,6 +1395,7 @@ Opencode v2 适配器管理 providers/settings、permissions 数组与 compactio
 - `/machines/<id>/<agent>/files?backup=0..5` 提供文件编辑器和备份内容。浏览器复用本地 Ace 资源提供 JSON / JSONC / TOML / YAML 高亮，以当前文件文本为修改基线；关闭未保存的编辑器时提供保存、放弃和继续编辑选项。
 - 文件编辑器的保存动作依次请求 `/preview` 和 `/apply`，以最新校验票据写入当前文件。校验或写入失败时，浏览器保留编辑内容；保存期间编辑器只读，关闭后释放编辑器实例及主题观察器。
 - SSH 连接和密码按浏览器与机器隔离，闲置三十分钟释放；单个清理 greenlet 每秒扫描会话、预览及 Claude 环境变量待清理记录，应用退出关闭全部会话。管理操作使用独立协作锁，本机磁盘与状态文件操作使用原生 I/O 线程池，Paramiko 的协作网络连接保留在服务线程的 Hub 中。
+- SSH 握手在管理锁外执行。重连、断开、机器变更或关闭服务会使对应的在途连接标识失效。建立连接或隧道、初始化 SFTP 各有 15 秒协作时限。路径解析结果仅在单次快照中复用，文档解析、编辑和 Claude 待清理字段处理在原生线程执行。
 - Claude 删除允许列表中的非空环境变量时先写空字符串，同一机器身份与路径只登记一条清理记录，实际保存合并字段并将到期时间设为约 10 秒后，无变化的保存保持到期时间。`state.json` 的可选 `claudeEnvCleanup` 字段保存机器、路径、字段名和到期时间，不保存变量值；服务重启继续扫描，SSH 离线等待有效连接，机器身份变化放弃原记录，访问或解析失败约 60 秒后重试。清理仅删除仍为空的登记字段，写入前复读文件检查外部变更。快照、原文编辑器、预览版本与备份使用最终逻辑内容，物理文件暂存空字符串；保存失败按物理原文回滚。此流程属于 Agent 配置控制平面，代理模型映射与正在运行的 Claude 会话选择分别由数据面和客户端管理。
 - Claude 默认路径为 `~/.claude/settings.json`；Codex 为 `~/.codex/config.toml`、`auth.json` 和 `.env`；opencode 为 `~/.config/opencode/opencode.json`。本机支持 `CLAUDE_CONFIG_DIR` 和 `CODEX_HOME`；远程主目录由 SFTP 查询。每个文件上限为 2 MiB。
 
@@ -1608,7 +1623,7 @@ flowchart LR
 - 一个 Agent 会话、预览与 Claude 环境变量清理 greenlet，一组按浏览器隔离的 SSH/SFTP 连接和临时凭据
 - 一个 Agent 配置登记文件，包含可恢复的按机器身份与文件路径合并的 Claude 待清理记录，以及本机或远程用户目录内的 Agent 配置和最多五份备份
 - 一组本地 OAuth 认证文件
-- 一组 Codex 单账号 token 刷新锁与一组独立的额度查询锁
+- Codex 与 Claude 各自的单账号令牌刷新锁，以及 Codex 独立的凭据准备锁和额度查询锁
 - 一组本地 OAuth 模型目录缓存
 - 一个按调用方、账号、模型和历史前缀隔离的有界 Codex 推理重放缓存
 - 一组本地 Codex 图片模型默认设置
@@ -1661,8 +1676,8 @@ sequenceDiagram
     opt api_keys.enabled=true
         Controller->>Controller: 校验 API Key hash、key 模型权限和 token 上限
         Controller->>KeyLimits: acquire_request(key)
-        KeyLimits->>KeyLimits: 检查内存并发占用
-        KeyLimits->>NativeIO: 原子检查与预占自然分钟、每日请求次数
+        KeyLimits->>KeyLimits: 按 Key 加锁并读取当前在途数量
+        KeyLimits->>NativeIO: 检查当前启用状态、并发上限并预占分钟和每日次数
         NativeIO->>SQLite: BEGIN IMMEDIATE / UPDATE / COMMIT
         SQLite-->>KeyLimits: 准入结果
         KeyLimits-->>Controller: 幂等释放回调，或 429 + Retry-After
@@ -1976,7 +1991,8 @@ sequenceDiagram
     end
     Note over Mapping,SQLite: highest_priority re-ranks normal candidates on every request
     Note over Mapping,SQLite: sticky_failover keeps the current normal candidate
-    Note over Mapping,SQLite: fallback excludes active 429 cooldowns; all targets cooling returns 429 and Retry-After
+    Note over Mapping,SQLite: fallback excludes active 429 cooldowns
+    Note over Mapping,SQLite: all targets cooling returns 429 and Retry-After
     Note over Mapping,SQLite: otherwise choose the highest-priority runtime target and stop fallback retry after one failure
 ```
 
@@ -2019,9 +2035,9 @@ flowchart LR
     Page[API Key / OAuth 页面] --> Save[SettingsService / 配置写锁]
     Save --> Snapshot[ConfigManager 快照]
     Request[新模型请求] --> Key[既有 API Key 鉴权]
-    Snapshot -. api_keys.enabled .-> Key
+    Snapshot -.->|api_keys.enabled| Key
     Key --> Route[Provider / 模型映射 / OAuth 路由]
-    Snapshot -. oauth.enabled .-> Gate[OAuth 目录与转发入口]
+    Snapshot -.->|oauth.enabled| Gate[OAuth 目录与转发入口]
     Route --> Gate
     Gate -->|启用| Upstream[OAuth 上游请求]
     Gate -->|关闭| Skip[不发布模型 / 不转发]

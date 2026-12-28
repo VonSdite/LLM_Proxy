@@ -60,6 +60,7 @@ const availableWidth = ref(0)
 const utilityWidth = ref(0)
 const headerWidths = ref<Record<string, number>>({})
 const contentWidths = ref<Record<string, number>>({})
+const columnsById = computed(() => new Map(props.columns.map((column) => [column.key, column])))
 const layoutColumns = computed(() =>
   props.adaptive
     ? props.columns.map((column) => {
@@ -288,7 +289,7 @@ const flexibleWeight = computed(() =>
 )
 function columnWidth(id: string, size: number) {
   if (props.adaptive) return `${displayedWidth(id, size)}px`
-  const column = props.columns.find((column) => column.key === id)
+  const column = columnsById.value.get(id)
   if (column?.fixed) return `${size}px`
   if (!flexibleWeight.value) return `${size}px`
   const extra = `max(0px, 100cqw - var(--table-utility-width) - ${table.getTotalSize()}px)`
@@ -360,8 +361,7 @@ function columnWidth(id: string, size: number) {
               :data-column-id="header.id"
               :style="{ width: columnWidth(header.id, header.getSize()) }"
               :class="{
-                'ui-table-right':
-                  props.columns.find((column) => column.key === header.id)?.align === 'right',
+                'ui-table-right': columnsById.get(header.id)?.align === 'right',
               }"
               :aria-sort="
                 header.column.getIsSorted() === 'asc'
@@ -383,9 +383,9 @@ function columnWidth(id: string, size: number) {
                   <span v-else>{{ header.column.columnDef.header }}</span>
                 </slot>
                 <UiHelpPopover
-                  v-if="props.columns.find((column) => column.key === header.id)?.help"
+                  v-if="columnsById.get(header.id)?.help"
                   :label="`${header.column.columnDef.header}说明`"
-                  :text="props.columns.find((column) => column.key === header.id)?.help"
+                  :text="columnsById.get(header.id)?.help"
                 />
                 <button
                   v-if="header.column.getCanSort()"
@@ -423,7 +423,7 @@ function columnWidth(id: string, size: number) {
         </thead>
         <tbody>
           <tr
-            v-for="row in table.getRowModel().rows"
+            v-for="(row, rowIndex) in table.getRowModel().rows"
             :key="row.id"
             class="ui-sort-item"
             :data-sort-id="row.id"
@@ -454,21 +454,23 @@ function columnWidth(id: string, size: number) {
               v-for="cell in row.getVisibleCells()"
               :key="cell.id"
               :class="{
-                'ui-table-right':
-                  tableColumns.find((column) => column.id === cell.column.id) &&
-                  props.columns.find((column) => column.key === cell.column.id)?.align === 'right',
+                'ui-table-right': columnsById.get(cell.column.id)?.align === 'right',
               }"
             >
               <div
                 class="ui-table-cell-content"
                 :data-content-column="
-                  adaptive &&
-                  props.columns.find((column) => column.key === cell.column.id)?.fitContent
+                  adaptive && columnsById.get(cell.column.id)?.fitContent
                     ? cell.column.id
                     : undefined
                 "
               >
-                <slot :name="`cell-${cell.column.id}`" :row="row.original" :value="cell.getValue()">
+                <slot
+                  :name="`cell-${cell.column.id}`"
+                  :row="row.original"
+                  :index="rowIndex"
+                  :value="cell.getValue()"
+                >
                   {{ cell.getValue() ?? '—' }}
                 </slot>
               </div>

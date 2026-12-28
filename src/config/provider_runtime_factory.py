@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import inspect
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -141,12 +142,11 @@ class ProviderRuntimeFactory:
         if not hook_path:
             return None
 
-        hook_file = self._resolve_hook_file(hook_path)
+        hook_file, signature = self._inspect_hook_file(hook_path)
         if hook_file is None:
             return None
         cache_key = str(hook_file)
 
-        signature = self._read_hook_signature(hook_file)
         cached = self._hook_cache.get(cache_key)
         if cached and cached.signature == signature:
             if cached.hook_ref is None:
@@ -197,24 +197,22 @@ class ProviderRuntimeFactory:
             return None
         return hook_file
 
-    @staticmethod
     @blocking_io
-    def _read_hook_signature(hook_file: Path) -> HookFileSignature | None:
-        """读取 Hook 文件签名。"""
+    def _inspect_hook_file(self, hook_path: str) -> tuple[Path | None, HookFileSignature | None]:
+        """路径检查和签名读取共用一次线程池调度，每个扩展点仍检查磁盘变化。"""
+        hook_file = self._resolve_hook_file(hook_path)
+        if hook_file is None:
+            return None, None
         try:
             stat_result = hook_file.stat()
         except FileNotFoundError:
-            return None
-        if not hook_file.is_file():
-            return None
-        return stat_result.st_mtime_ns, stat_result.st_size
+            return hook_file, None
+        if not stat.S_ISREG(stat_result.st_mode):
+            return hook_file, None
+        return hook_file, (stat_result.st_mtime_ns, stat_result.st_size)
 
     def _load_hook_from_file(self, hook_file: Path, signature: HookFileSignature) -> HookModule | None:
         """从 Hook 文件创建新实例。"""
-        if not run_blocking(hook_file.exists):
-            self._logger.warning("Hook file not found: %s", hook_file)
-            return None
-
         root_dir = str(self._base_dir)
         hook_dir = str(hook_file.parent)
         inserted_paths: list[str] = []

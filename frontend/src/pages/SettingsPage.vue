@@ -364,6 +364,9 @@ function leaveGroup(event: FocusEvent, group: 'basic' | 'admin') {
                   llm_request_trace.log，包括请求行、Header 和 Payload。
                 </p>
                 <p>
+                  流式响应的上游和下游日志各保留前 1 MiB，超出部分标记为截断。客户端仍接收完整响应。
+                </p>
+                <p>
                   用于检查协议转换与转发内容，可能包含完整提示词和凭据，日志体积也会明显增加；关闭后停止记录新的
                   Trace，已有文件保留。
                 </p>

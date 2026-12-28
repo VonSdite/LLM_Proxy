@@ -11,6 +11,14 @@ from collections.abc import Iterable
 from typing import Any
 
 from ..proxy_core import DownstreamChunk, StreamEvent
+from ..proxy_core.stream_text import (
+    accumulated_text,
+    append_text_delta,
+    finish_chat_message,
+    finish_response_item,
+    finish_text_fields,
+    indexed_part,
+)
 from .reasoning_utils import extract_openai_reasoning_delta
 from .registry import Translator
 
@@ -296,6 +304,7 @@ class _OpenAIChatResponseAccumulator:
         for index in sorted(self._choices):
             entry = self._choices[index]
             message = dict(entry["message"])
+            finish_chat_message(message)
             message.setdefault("role", "assistant")
             message.setdefault("content", "")
             finish_reason = entry.get("finish_reason")
@@ -371,13 +380,13 @@ class _OpenAIChatResponseAccumulator:
         for field in ("content", "refusal"):
             value = delta.get(field)
             if isinstance(value, str):
-                message[field] = str(message.get(field) or "") + value
+                append_text_delta(message, field, value)
             elif value is not None and field not in message:
                 message[field] = value
 
         reasoning_content = delta.get("reasoning_content")
         if isinstance(reasoning_content, str) and reasoning_content:
-            message["reasoning_content"] = str(message.get("reasoning_content") or "") + reasoning_content
+            append_text_delta(message, "reasoning_content", reasoning_content)
 
         tool_calls = delta.get("tool_calls")
         if isinstance(tool_calls, list):
@@ -459,31 +468,13 @@ class _OpenAIChatResponseAccumulator:
 
     @staticmethod
     def _merge_tool_calls(message: dict[str, Any], tool_calls: list[Any]) -> None:
-        merged = message.setdefault("tool_calls", [])
-        if not isinstance(merged, list):
-            merged = []
-            message["tool_calls"] = merged
-
+        message.setdefault("tool_calls", [])
         for position, raw_tool_call in enumerate(tool_calls):
             if not isinstance(raw_tool_call, dict):
                 continue
-            index = _coerce_int(raw_tool_call.get("index"), position)
-            while len(merged) <= index:
-                merged.append(
-                    {
-                        "id": "",
-                        "type": "function",
-                        "function": {"name": "", "arguments": ""},
-                    }
-                )
-            target = merged[index]
-            if not isinstance(target, dict):
-                target = {
-                    "id": "",
-                    "type": "function",
-                    "function": {"name": "", "arguments": ""},
-                }
-                merged[index] = target
+            target = indexed_part(message, "tool_calls", raw_tool_call.get("index"), default=position)
+            if not target:
+                target.update({"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
             if raw_tool_call.get("id") not in (None, ""):
                 target["id"] = str(raw_tool_call["id"])
             if raw_tool_call.get("type") not in (None, ""):
@@ -497,7 +488,7 @@ class _OpenAIChatResponseAccumulator:
                 _merge_stream_name(target_function, str(name))
             arguments = function.get("arguments")
             if isinstance(arguments, str):
-                target_function["arguments"] = str(target_function.get("arguments") or "") + arguments
+                append_text_delta(target_function, "arguments", arguments)
 
     @staticmethod
     def _replace_message_from_full(current: dict[str, Any], full: dict[str, Any]) -> None:
@@ -512,7 +503,7 @@ class _OpenAIChatResponseAccumulator:
             message["audio"] = target
         for field, value in audio.items():
             if field in {"data", "transcript"} and isinstance(value, str):
-                target[field] = str(target.get(field) or "") + value
+                append_text_delta(target, field, value)
             else:
                 target[field] = copy.deepcopy(value)
 
@@ -527,7 +518,7 @@ class _OpenAIChatResponseAccumulator:
             _merge_stream_name(target, str(name))
         arguments = function_call.get("arguments")
         if isinstance(arguments, str):
-            target["arguments"] = str(target.get("arguments") or "") + arguments
+            append_text_delta(target, "arguments", arguments)
 
 
 class _OpenAIResponsesResponseAccumulator:
@@ -697,54 +688,21 @@ class _OpenAIResponsesResponseAccumulator:
                 "role": "assistant",
             },
         )
-        content = item.setdefault("content", [])
-        if not isinstance(content, list):
-            content = []
-            item["content"] = content
-        content_index = _coerce_int(payload.get("content_index"), len(content))
-        while len(content) <= content_index:
-            content.append({})
-        if isinstance(content[content_index], dict):
-            _merge_content_block(content[content_index], part)
-        else:
-            content[content_index] = copy.deepcopy(part)
+        _merge_content_block(indexed_part(item, "content", payload.get("content_index"), default=None), part)
 
     def _append_message_content(self, payload: dict[str, Any], content_type: str, value: Any) -> None:
         if not isinstance(value, str):
             return
         item = self._ensure_message_item(payload)
-        content = item.setdefault("content", [])
-        if not isinstance(content, list):
-            content = []
-            item["content"] = content
-        content_index = _coerce_int(payload.get("content_index"), 0)
-        while len(content) <= content_index:
-            content.append({"type": content_type})
-        block = content[content_index]
-        if not isinstance(block, dict):
-            block = {"type": content_type}
-            content[content_index] = block
+        block = indexed_part(item, "content", payload.get("content_index"))
         block.setdefault("type", content_type)
-        if content_type == "refusal":
-            block["refusal"] = str(block.get("refusal") or "") + value
-        else:
-            block["text"] = str(block.get("text") or "") + value
+        append_text_delta(block, "refusal" if content_type == "refusal" else "text", value)
 
     def _set_message_content(self, payload: dict[str, Any], content_type: str, value: Any) -> None:
         if not isinstance(value, str):
             return
         item = self._ensure_message_item(payload)
-        content = item.setdefault("content", [])
-        if not isinstance(content, list):
-            content = []
-            item["content"] = content
-        content_index = _coerce_int(payload.get("content_index"), 0)
-        while len(content) <= content_index:
-            content.append({"type": content_type})
-        block = content[content_index]
-        if not isinstance(block, dict):
-            block = {"type": content_type}
-            content[content_index] = block
+        block = indexed_part(item, "content", payload.get("content_index"))
         block["type"] = content_type
         if content_type == "refusal":
             block["refusal"] = value
@@ -754,49 +712,23 @@ class _OpenAIResponsesResponseAccumulator:
     def _append_reasoning_summary(self, payload: dict[str, Any], value: Any) -> None:
         if not isinstance(value, str):
             return
-        summary = self._ensure_reasoning_item(payload).setdefault("summary", [])
-        if not isinstance(summary, list):
-            summary = []
-            self._ensure_reasoning_item(payload)["summary"] = summary
-        index = _coerce_int(payload.get("summary_index"), 0)
-        while len(summary) <= index:
-            summary.append({"type": "summary_text", "text": ""})
-        part = summary[index]
-        if not isinstance(part, dict):
-            part = {"type": "summary_text", "text": ""}
-            summary[index] = part
+        part = indexed_part(self._ensure_reasoning_item(payload), "summary", payload.get("summary_index"))
         part["type"] = "summary_text"
-        part["text"] = str(part.get("text") or "") + value
+        append_text_delta(part, "text", value)
 
     def _absorb_reasoning_part(self, payload: dict[str, Any]) -> None:
         part = payload.get("part")
         if not isinstance(part, dict):
             return
         item = self._ensure_reasoning_item(payload)
-        summary = item.setdefault("summary", [])
-        if not isinstance(summary, list):
-            summary = []
-            item["summary"] = summary
-        index = _coerce_int(payload.get("summary_index"), len(summary))
-        while len(summary) <= index:
-            summary.append({})
-        if isinstance(summary[index], dict):
-            _merge_content_block(summary[index], part)
-        else:
-            summary[index] = copy.deepcopy(part)
+        _merge_content_block(indexed_part(item, "summary", payload.get("summary_index"), default=None), part)
 
     def _set_reasoning_summary(self, payload: dict[str, Any], value: Any) -> None:
         if not isinstance(value, str):
             return
         item = self._ensure_reasoning_item(payload)
-        summary = item.setdefault("summary", [])
-        if not isinstance(summary, list):
-            summary = []
-            item["summary"] = summary
-        index = _coerce_int(payload.get("summary_index"), 0)
-        while len(summary) <= index:
-            summary.append({"type": "summary_text", "text": ""})
-        summary[index] = {"type": "summary_text", "text": value}
+        part = indexed_part(item, "summary", payload.get("summary_index"))
+        part.update({"type": "summary_text", "text": value})
 
     def _consume_function_arguments(self, payload: dict[str, Any], completed: bool) -> None:
         item = self._ensure_output_item(
@@ -815,7 +747,7 @@ class _OpenAIResponsesResponseAccumulator:
             item["arguments"] = value
             item["status"] = "completed"
         else:
-            item["arguments"] = str(item.get("arguments") or "") + value
+            append_text_delta(item, "arguments", value)
 
     def _consume_custom_tool_input(self, payload: dict[str, Any], completed: bool) -> None:
         item = self._ensure_output_item(
@@ -834,23 +766,16 @@ class _OpenAIResponsesResponseAccumulator:
             item["input"] = value
             item["status"] = "completed"
         else:
-            item["input"] = str(item.get("input") or "") + value
+            append_text_delta(item, "input", value)
 
     def _absorb_text_annotation(self, payload: dict[str, Any]) -> None:
         annotation = payload.get("annotation")
         if not isinstance(annotation, dict):
             return
         item = self._ensure_message_item(payload)
-        content = item.setdefault("content", [])
-        if not isinstance(content, list):
-            return
-        content_index = _coerce_int(payload.get("content_index"), 0)
-        while len(content) <= content_index:
-            content.append({"type": "output_text", "text": ""})
-        block = content[content_index]
-        if not isinstance(block, dict):
-            block = {"type": "output_text", "text": ""}
-            content[content_index] = block
+        block = indexed_part(item, "content", payload.get("content_index"))
+        block.setdefault("type", "output_text")
+        block.setdefault("text", "")
         block.setdefault("annotations", []).append(copy.deepcopy(annotation))
 
     def _ensure_message_item(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -913,12 +838,11 @@ class _OpenAIResponsesResponseAccumulator:
     @staticmethod
     def _merge_output_item(target: dict[str, Any], source: dict[str, Any]) -> None:
         for field, value in source.items():
-            if field == "content" and isinstance(value, list):
-                existing = target.get("content")
-                target["content"] = _merge_content_lists(existing, value)
-            elif field == "summary" and isinstance(value, list):
-                existing = target.get("summary")
-                target["summary"] = _merge_content_lists(existing, value)
+            if field in {"content", "summary"} and isinstance(value, list):
+                target.setdefault(field, [])
+                for index, block in enumerate(value):
+                    if isinstance(block, dict):
+                        _merge_content_block(indexed_part(target, field, index), block)
             elif field in {"arguments", "input"} and value in (None, "") and target.get(field) not in (None, ""):
                 continue
             elif value is not None:
@@ -933,6 +857,7 @@ class _OpenAIResponsesResponseAccumulator:
             str(item.get("id")): position for position, item in enumerate(output) if item.get("id") not in (None, "")
         }
         for index, accumulated in sorted(self._output_items.items()):
+            finish_response_item(accumulated)
             item_id = str(accumulated.get("id") or "")
             position = id_to_position.get(item_id) if item_id else None
             if position is None and index < len(output):
@@ -1045,6 +970,7 @@ class _ClaudeResponseAccumulator:
         for index in self._block_order:
             block = self._blocks[index]
             self._finalize_tool_input(block)
+            finish_text_fields(block)
             content.append(copy.deepcopy(block))
         self._message["content"] = content
         if self._message.get("stop_reason") in (None, ""):
@@ -1093,11 +1019,11 @@ class _ClaudeResponseAccumulator:
             self._merge_block(index, {"type": default_type})
         block = self._blocks[index]
         if delta_type == "text_delta" and isinstance(delta.get("text"), str):
-            block["text"] = str(block.get("text") or "") + delta["text"]
+            append_text_delta(block, "text", delta["text"])
         elif delta_type == "thinking_delta" and isinstance(delta.get("thinking"), str):
-            block["thinking"] = str(block.get("thinking") or "") + delta["thinking"]
+            append_text_delta(block, "thinking", delta["thinking"])
         elif delta_type == "signature_delta" and isinstance(delta.get("signature"), str):
-            block["signature"] = str(block.get("signature") or "") + delta["signature"]
+            append_text_delta(block, "signature", delta["signature"])
         elif delta_type == "input_json_delta" and isinstance(delta.get("partial_json"), str):
             block.setdefault("_input_json_parts", []).append(delta["partial_json"])
         elif delta_type == "citations_delta" and isinstance(delta.get("citation"), dict):
@@ -1132,10 +1058,9 @@ class _ClaudeResponseAccumulator:
         for field, value in source.items():
             if field == "input" and isinstance(value, dict):
                 target[field] = copy.deepcopy(value)
-            elif field == "text" and isinstance(value, str):
-                target[field] = value if len(value) >= len(str(target.get(field) or "")) else target.get(field)
-            elif field == "thinking" and isinstance(value, str):
-                target[field] = value if len(value) >= len(str(target.get(field) or "")) else target.get(field)
+            elif field in {"text", "thinking"} and isinstance(value, str):
+                if len(value) >= len(accumulated_text(target, field)):
+                    target[field] = value
             elif value is not None:
                 target[field] = copy.deepcopy(value)
         return target
@@ -1228,7 +1153,7 @@ def _merge_content_lists(existing: Any, incoming: list[Any]) -> list[Any]:
 def _merge_content_block(target: dict[str, Any], source: dict[str, Any]) -> None:
     for field, value in source.items():
         if field in {"text", "refusal"} and isinstance(value, str):
-            current = str(target.get(field) or "")
+            current = accumulated_text(target, field)
             if len(value) >= len(current):
                 target[field] = value
         elif value is not None:

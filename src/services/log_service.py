@@ -12,6 +12,7 @@ from typing import Any
 from ..application.app_context import AppContext
 from ..proxy_core.image_calls import normalize_image_calls
 from ..repositories import LogRepository
+from ..utils.database import SQLiteRow
 from ..utils.local_time import normalize_local_datetime_text
 
 
@@ -23,7 +24,7 @@ class LogService:
         self._repository = repository
 
     @staticmethod
-    def _format_request_log(log: dict[str, Any]) -> dict[str, Any]:
+    def _format_request_log(log: dict[str, Any] | SQLiteRow) -> dict[str, Any]:
         """统一请求时间格式，汇总各次上游尝试实际发生的图片调用。"""
         normalized = dict(log)
         normalized["start_time"] = normalize_local_datetime_text(normalized.get("start_time"))
@@ -399,7 +400,7 @@ class LogService:
                 sort_key=sort_key,
                 sort_direction=sort_direction,
             )
-            return [self._format_request_log(dict(row)) for row in rows]
+            return [self._format_request_log(row) for row in rows]
         except Exception as exc:
             self._logger.error(f"Failed to get all request logs: {exc}")
             return []
@@ -415,16 +416,7 @@ class LogService:
         target_model_id: str | Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """导出统计迁移包。"""
-        request_logs = self._repository.export_request_logs(
-            start_date=start_date,
-            end_date=end_date,
-            username=username,
-            request_model=request_model,
-            response_model=response_model,
-            ip_address=ip_address,
-            target_model_id=target_model_id,
-        )
-        daily_stats = self._repository.export_daily_stats(
+        request_logs, daily_stats = self._repository.export_statistics_package(
             start_date=start_date,
             end_date=end_date,
             username=username,
@@ -465,16 +457,7 @@ class LogService:
         if not request_logs and not daily_stats:
             raise ValueError("Statistics import payload must include request_logs or daily_request_stats")
 
-        request_logs_result = (
-            self._repository.import_request_logs(request_logs)
-            if request_logs
-            else {"count": 0, "inserted_count": 0, "skipped_count": 0, "duplicate_count": 0}
-        )
-        daily_stats_result = (
-            self._repository.import_daily_stats(daily_stats)
-            if daily_stats
-            else {"count": 0, "inserted_count": 0, "updated_count": 0, "merged_count": 0}
-        )
+        request_logs_result, daily_stats_result = self._repository.import_statistics_package(request_logs, daily_stats)
         result = {
             "count": request_logs_result.get("count", 0) + daily_stats_result.get("count", 0),
             "inserted_count": request_logs_result.get("inserted_count", 0)

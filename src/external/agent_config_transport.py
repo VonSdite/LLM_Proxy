@@ -18,9 +18,10 @@ from urllib.request import getproxies, proxy_bypass
 
 import paramiko
 import socks
+from gevent import Timeout
 from paramiko.auth_strategy import AuthStrategy, NoneAuth, Password
 
-from ..utils.blocking_io import blocking_io
+from ..utils.blocking_io import blocking_io, run_blocking
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 CONNECT_TIMEOUT = 15
@@ -254,7 +255,8 @@ def proxy_socket(host: str, port: int, mode: str, url: str = "") -> socket.socke
     stream = socket.create_connection((proxy["host"], proxy["port"]), timeout=CONNECT_TIMEOUT)
     try:
         if proxy["scheme"] == "https":
-            stream = ssl.create_default_context().wrap_socket(stream, server_hostname=proxy["host"])
+            context = run_blocking(ssl.create_default_context)
+            stream = context.wrap_socket(stream, server_hostname=proxy["host"])
         authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
         request = f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n"
         if proxy["username"] or proxy["password"]:
@@ -281,7 +283,7 @@ def connect_ssh(
 ) -> tuple[SftpConfigFiles, str]:
     """验证系统 known_hosts 或已登记的指纹，首次未知密钥由页面确认。"""
     client = paramiko.SSHClient()
-    client.load_system_host_keys()
+    run_blocking(client.load_system_host_keys)
     fingerprint = ""
     expected = machine.get("fingerprint") or trust_fingerprint
 
@@ -310,8 +312,10 @@ def connect_ssh(
             yield NoneAuth(machine["user"])
             yield Password(machine["user"], lambda: "")
 
-    stream = proxy_socket(machine["host"], int(machine["port"]), machine["proxy"]["mode"], proxy_url)
+    stream = None
     try:
+        with Timeout(CONNECT_TIMEOUT, TimeoutError("SSH proxy connection deadline exceeded")):
+            stream = proxy_socket(machine["host"], int(machine["port"]), machine["proxy"]["mode"], proxy_url)
         client.connect(
             machine["host"],
             port=int(machine["port"]),
@@ -329,8 +333,13 @@ def connect_ssh(
         fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
         if expected and fingerprint != expected:
             raise AgentConfigError("SSH 主机指纹与登记值不一致", "host_key_changed", 409)
-        return SftpConfigFiles(client), fingerprint
+        # open_sftp 在通道可用前已需要等待服务器确认，通道自身的读超时尚未生效。
+        with Timeout(CONNECT_TIMEOUT, TimeoutError("SFTP initialization deadline exceeded")):
+            return SftpConfigFiles(client), fingerprint
     except BaseException:
-        client.close()
-        stream.close()
+        try:
+            client.close()
+        finally:
+            if stream is not None:
+                stream.close()
         raise

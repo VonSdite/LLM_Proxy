@@ -727,6 +727,37 @@ class ProviderTransportTests(unittest.TestCase):
 
 
 class ProviderManagerEnabledTests(unittest.TestCase):
+    def test_reload_publishes_only_complete_provider_registries(self) -> None:
+        ctx = AppContext(
+            logger=FakeLogger(),
+            config_manager=None,
+            root_path=Path(__file__).resolve().parents[1],
+            flask_app=Flask(__name__),
+        )
+        manager = ProviderManager(ctx)
+
+        def schema(name):
+            return ProviderConfigSchema.from_mapping(
+                {"name": name, "api": "https://example.com/v1", "model_list": ["model"]}
+            )
+
+        manager.load_providers([schema("old")])
+        original = manager._runtime_factory.build_provider_from_spec
+        seen = []
+
+        def build(spec):
+            seen.append(manager.list_model_names())
+            return original(spec)
+
+        with patch.object(manager._runtime_factory, "build_provider_from_spec", side_effect=build):
+            manager.load_providers([schema("first"), schema("second")])
+        self.assertEqual([("old/model",), ("old/model",)], seen)
+        with self.assertRaises(ValueError):
+            manager.load_providers([schema("new"), schema("new")])
+        self.assertEqual(("first/model", "second/model"), manager.list_visible_model_names())
+        self.assertIsNotNone(manager.get_provider_for_model("second/model"))
+        self.assertIsNone(manager.get_provider_view("new"))
+
     def test_hidden_model_remains_routable_but_is_not_visible(self) -> None:
         ctx = AppContext(
             logger=FakeLogger(),

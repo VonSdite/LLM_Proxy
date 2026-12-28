@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -12,7 +13,9 @@ from uuid import uuid4
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
+import gevent
 from flask import Flask
+from gevent.monkey import get_original
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -23,6 +26,7 @@ from src.repositories.log_repository import LogRepository
 from src.repositories.user_repository import UserRepository
 from src.services import AuthenticationService, LogService, SettingsService
 from src.utils.database import create_connection_factory
+from src.utils.local_time import normalize_local_datetime_text, parse_local_datetime
 
 
 class FakeLogger:
@@ -99,6 +103,18 @@ class FakeSettingsService:
     def update_debug_settings(self, payload: dict) -> dict:
         del payload
         raise RuntimeError("Settings service is not configured for this test")
+
+
+class LocalTimeTests(unittest.TestCase):
+    def test_database_timestamp_fast_path_keeps_legacy_formats_and_rejects_invalid_dates(self):
+        canonical = "2026-04-08 09:12:09.123000"
+        self.assertEqual(canonical, normalize_local_datetime_text(canonical))
+        for value in ("2026-04-08 09:12:09.123", " 2026-4-8 9:12:9.123 "):
+            self.assertEqual(canonical, normalize_local_datetime_text(value))
+        self.assertEqual("2026-04-08 09:12:09.000000", normalize_local_datetime_text("2026-04-08 09:12:09"))
+        for invalid in ("2026-04-31 09:12:09.123456", "2026-04-08T09:12:09", canonical + "7", canonical + "+00:00"):
+            self.assertIsNone(parse_local_datetime(invalid))
+            self.assertEqual(invalid, normalize_local_datetime_text(invalid))
 
 
 class DashboardFilterApiTests(unittest.TestCase):
@@ -1111,6 +1127,29 @@ class DashboardFilterApiTests(unittest.TestCase):
         self.assertEqual("target/provider-model", mapped_payload["logs"][0]["target_model_id"])
         self.assertEqual("actual-upstream-model", mapped_payload["logs"][0]["response_model"])
 
+    def test_workbook_generation_does_not_block_the_hub(self) -> None:
+        original = WebController._clean_excel_text
+        ticks = []
+        workers = []
+        thread_id = get_original("_thread", "get_ident")
+        caller = thread_id()
+
+        def slow_text(value):
+            if not workers:
+                workers.append(thread_id())
+                get_original("time", "sleep")(0.1)
+            return original(value)
+
+        timer = gevent.spawn_later(0.02, ticks.append, True)
+        try:
+            with patch.object(WebController, "_clean_excel_text", staticmethod(slow_text)):
+                response = self.client.get("/api/statistics/export", query_string={**self.DATE_FILTER, "tab": "logs"})
+            self.assertEqual(200, response.status_code)
+            self.assertEqual([True], ticks)
+            self.assertNotEqual(caller, workers[0])
+        finally:
+            timer.kill()
+
     def test_statistics_export_logs_returns_full_xlsx_without_pagination(self) -> None:
         self._log_request(
             "mapped-model",
@@ -1355,6 +1394,39 @@ class DashboardFilterApiTests(unittest.TestCase):
                 for item in payload["daily_request_stats"]
             },
         )
+
+    def test_concurrent_write_does_not_split_statistics_export_snapshot(self):
+        committed = []
+
+        def insert_between_queries(sql):
+            if not committed and "FROM daily_request_stats d" in sql:
+                committed.append(True)
+                self._log_request("model-new", "response", 6, "192.0.2.1", datetime(2026, 4, 8, 15))
+
+        @contextmanager
+        def traced_connection():
+            with self.connection_factory() as conn:
+                conn.set_trace_callback(insert_between_queries)
+                yield conn
+
+        with patch.object(self.log_repository, "_get_connection", traced_connection):
+            snapshot = self.log_service.export_daily_stats(**self.DATE_FILTER)
+        self.assertTrue(committed)
+        self.assertEqual(4, len(snapshot["request_logs"]))
+        self.assertEqual(4, sum(row["request_count"] for row in snapshot["daily_request_stats"]))
+        current = self.log_service.export_daily_stats(**self.DATE_FILTER)
+        self.assertEqual(5, len(current["request_logs"]))
+        self.assertEqual(5, sum(row["request_count"] for row in current["daily_request_stats"]))
+
+    def test_failed_statistics_import_rolls_back_both_tables(self):
+        original = self.log_service.export_daily_stats(**self.DATE_FILTER)
+        payload = {
+            "request_logs": [{**original["request_logs"][0], "request_model": "must-roll-back"}],
+            "daily_request_stats": [original["daily_request_stats"][0], {"stat_date": "invalid"}],
+        }
+        response = self.client.post("/api/statistics/daily-stats/import", json=payload)
+        self.assertEqual(400, response.status_code)
+        self.assertEqual(original, self.log_service.export_daily_stats(**self.DATE_FILTER))
 
     def test_daily_stats_import_merges_duplicate_keys(self) -> None:
         payload = {

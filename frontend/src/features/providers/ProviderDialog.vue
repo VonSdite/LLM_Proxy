@@ -232,8 +232,9 @@ const dirty = useDraftChanges(() => ({ draft: draft.value, authMode: authMode.va
           :error="errors.timeout_seconds"
           :help="[
             '作用：限制上游连接与读取的等待时间，单位为秒。',
-            '流式响应：主要限制等待下一段数据的时间，不是整段对话的总时长。',
-            '留空：使用 1200 秒。',
+            '代理流式响应时，限制等待下一段数据的时间。',
+            '模型测试按单次尝试计时，拉取模型按每个候选地址计时。',
+            '留空时代理和模型测试使用 1200 秒，拉取模型使用 10 秒。',
           ]"
         >
           <UiNumberInput

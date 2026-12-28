@@ -44,6 +44,9 @@ from .proxy_transport_gateway import ProxyTransportGateway
 from .upstream_observation import observe_opened
 from .upstream_request_builder import build_upstream_request
 
+MAX_STREAM_TRACE_BYTES = 1024 * 1024
+_TRACE_TRUNCATED = b"\n[Stream trace truncated]"
+
 
 @dataclass(frozen=True)
 class ProxyErrorInfo:
@@ -246,7 +249,7 @@ class ProxyService:
                 if attempt_finalized:
                     return
                 attempt_finalized = True
-                if self._auth_group_manager is None:
+                if selected_auth is None or self._auth_group_manager is None:
                     return
                 self._auth_group_manager.finish(
                     selected_auth,
@@ -298,7 +301,7 @@ class ProxyService:
                     stream=requested_stream,
                     attempt=attempt + 1,
                 )
-                if self._auth_group_manager is not None:
+                if selected_auth is not None and self._auth_group_manager is not None:
                     self._auth_group_manager.mark_request_dispatched(selected_auth)
 
                 opened = self._coerce_opened_response(
@@ -703,9 +706,16 @@ class ProxyService:
 
     @staticmethod
     def _extend_trace_buffer(payload_buffer: bytearray | None, payload: Any) -> None:
-        if payload_buffer is None:
+        """日志队列只限制已提交记录，长连接的上下游调试副本也需独立限长。"""
+        if payload_buffer is None or len(payload_buffer) > MAX_STREAM_TRACE_BYTES:
             return
-        payload_buffer.extend(ProxyService._coerce_trace_bytes(payload))
+        data = ProxyService._coerce_trace_bytes(payload)
+        remaining = MAX_STREAM_TRACE_BYTES - len(payload_buffer)
+        if len(data) <= remaining:
+            payload_buffer.extend(data)
+        else:
+            payload_buffer.extend(data[:remaining])
+            payload_buffer.extend(_TRACE_TRUNCATED)
 
     @staticmethod
     def _filter_response_headers(headers: Any) -> dict[str, str]:

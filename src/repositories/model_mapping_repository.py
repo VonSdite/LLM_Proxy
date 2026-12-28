@@ -5,11 +5,21 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..config.model_mapping_config import DEFAULT_MODEL_MAPPING_STRATEGY, ModelMappingSchema
 from ..utils.database import ConnectionFactory, database_operation
 from ..utils.local_time import now_local_datetime_text
+
+
+@dataclass
+class MappingSnapshot:
+    """同一 SQLite 读事务中的映射定义和运行状态，导出只使用定义。"""
+
+    definition: dict[str, Any]
+    current_target_id: str | None
+    runtime_states: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class ModelMappingRepository:
@@ -96,26 +106,90 @@ class ModelMappingRepository:
             )
 
     @database_operation()
-    def list_mappings(self) -> list[dict[str, Any]]:
+    def list_mapping_ids(self, *, enabled_only: bool = False) -> tuple[str, ...]:
+        """权限目录只读取映射 ID。"""
         with self._get_connection() as conn:
+            where = "WHERE enabled = 1" if enabled_only else ""
+            return tuple(row["id"] for row in conn.execute(f"SELECT id FROM model_mappings {where} ORDER BY id"))
+
+    @database_operation()
+    def list_enabled_mappings_for_targets(self, target_ids: set[str]) -> tuple[str, ...]:
+        """只返回包含指定目标的生效映射，模型列表不需要载入故障状态。"""
+        if not target_ids:
+            return ()
+        placeholders = ",".join("?" for _ in target_ids)
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT m.id FROM model_mappings m
+                JOIN model_mapping_targets t ON t.mapping_id = m.id
+                WHERE m.enabled = 1 AND t.target_model_id IN ({placeholders})
+                ORDER BY m.id
+                """,
+                tuple(target_ids),
+            )
+            return tuple(row["id"] for row in rows)
+
+    @database_operation()
+    def is_mapping_enabled(self, mapping_id: str) -> bool:
+        with self._get_connection() as conn:
+            return (
+                conn.execute("SELECT 1 FROM model_mappings WHERE id = ? AND enabled = 1", (mapping_id,)).fetchone()
+                is not None
+            )
+
+    @database_operation()
+    def list_snapshots(self, mapping_id: str | None = None) -> list[MappingSnapshot]:
+        """按主键读取单个映射，或批量读取管理页面需要的全部定义和状态。"""
+        params = () if mapping_id is None else (mapping_id,)
+        with self._get_connection() as conn:
+            # SQLite 默认不会为 SELECT 开启事务，显式固定两次查询的读快照。
+            conn.execute("BEGIN")
             mappings = conn.execute(
-                """
-                SELECT id, enabled, sort_order, strategy, cooldown_seconds_on_429,
-                       safe_desensitization_enabled, created_at, updated_at
-                FROM model_mappings
-                ORDER BY sort_order, created_at, id
-                """
+                f"""
+                SELECT m.*, r.current_target_model_id
+                FROM model_mappings m
+                LEFT JOIN model_mapping_runtime r ON r.mapping_id = m.id
+                {"WHERE m.id = ?" if params else ""}
+                ORDER BY m.sort_order, m.created_at, m.id
+                """,
+                params,
             ).fetchall()
+            if not mappings:
+                return []
             targets = conn.execute(
-                """
-                SELECT mapping_id, target_model_id, priority, enabled, sort_order, created_at, updated_at
-                FROM model_mapping_targets
-                ORDER BY mapping_id, sort_order, target_model_id
-                """
+                f"""
+                SELECT t.*, r.auto_disabled, r.disabled_reason, r.cooldown_until,
+                       r.last_status_code, r.last_error_type, r.last_error_message, r.updated_at AS runtime_updated_at
+                FROM model_mapping_targets t
+                LEFT JOIN model_mapping_target_runtime r USING (mapping_id, target_model_id)
+                {"WHERE t.mapping_id = ?" if params else ""}
+                ORDER BY t.mapping_id, t.sort_order, t.target_model_id
+                """,
+                params,
             ).fetchall()
-        targets_by_mapping: dict[str, list[dict[str, Any]]] = {}
+        snapshots = {
+            row["id"]: MappingSnapshot(
+                definition={
+                    "id": row["id"],
+                    "enabled": bool(row["enabled"]),
+                    "sort_order": int(row["sort_order"]),
+                    "strategy": str(row["strategy"] or DEFAULT_MODEL_MAPPING_STRATEGY),
+                    "cooldown_seconds_on_429": int(row["cooldown_seconds_on_429"]),
+                    "safe_desensitization_enabled": bool(row["safe_desensitization_enabled"]),
+                    "targets": [],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                },
+                current_target_id=row["current_target_model_id"],
+            )
+            for row in mappings
+        }
         for row in targets:
-            targets_by_mapping.setdefault(row["mapping_id"], []).append(
+            snapshot = snapshots.get(row["mapping_id"])
+            if snapshot is None:
+                continue
+            snapshot.definition["targets"].append(
                 {
                     "model_id": row["target_model_id"],
                     "priority": int(row["priority"]),
@@ -125,23 +199,20 @@ class ModelMappingRepository:
                     "updated_at": row["updated_at"],
                 }
             )
-        return [
-            {
-                "id": row["id"],
-                "enabled": bool(row["enabled"]),
-                "sort_order": int(row["sort_order"]),
-                "strategy": str(row["strategy"] or DEFAULT_MODEL_MAPPING_STRATEGY),
-                "cooldown_seconds_on_429": int(row["cooldown_seconds_on_429"]),
-                "safe_desensitization_enabled": bool(row["safe_desensitization_enabled"]),
-                "targets": targets_by_mapping.get(row["id"], []),
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-            }
-            for row in mappings
-        ]
+            if row["auto_disabled"] is not None:
+                snapshot.runtime_states[row["target_model_id"]] = self._runtime_state(row)
+        return list(snapshots.values())
+
+    def get_snapshot(self, mapping_id: str) -> MappingSnapshot | None:
+        snapshots = self.list_snapshots(mapping_id)
+        return snapshots[0] if snapshots else None
+
+    def list_mappings(self) -> list[dict[str, Any]]:
+        return [snapshot.definition for snapshot in self.list_snapshots()]
 
     def get_mapping(self, mapping_id: str) -> dict[str, Any] | None:
-        return next((item for item in self.list_mappings() if item["id"] == mapping_id), None)
+        snapshot = self.get_snapshot(mapping_id)
+        return snapshot.definition if snapshot else None
 
     @database_operation(write=True)
     def create_mapping(self, mapping: ModelMappingSchema) -> None:
@@ -297,23 +368,24 @@ class ModelMappingRepository:
             rows = conn.execute(
                 """
                 SELECT target_model_id, auto_disabled, disabled_reason, cooldown_until,
-                       last_status_code, last_error_type, last_error_message, updated_at
+                       last_status_code, last_error_type, last_error_message, updated_at AS runtime_updated_at
                 FROM model_mapping_target_runtime
                 WHERE mapping_id = ?
                 """,
                 (mapping_id,),
             ).fetchall()
+        return {row["target_model_id"]: self._runtime_state(row) for row in rows}
+
+    @staticmethod
+    def _runtime_state(row: Any) -> dict[str, Any]:
         return {
-            row["target_model_id"]: {
-                "auto_disabled": bool(row["auto_disabled"]),
-                "disabled_reason": row["disabled_reason"],
-                "cooldown_until": row["cooldown_until"],
-                "last_status_code": row["last_status_code"],
-                "last_error_type": row["last_error_type"],
-                "last_error_message": row["last_error_message"],
-                "updated_at": row["updated_at"],
-            }
-            for row in rows
+            "auto_disabled": bool(row["auto_disabled"]),
+            "disabled_reason": row["disabled_reason"],
+            "cooldown_until": row["cooldown_until"],
+            "last_status_code": row["last_status_code"],
+            "last_error_type": row["last_error_type"],
+            "last_error_message": row["last_error_message"],
+            "updated_at": row["runtime_updated_at"],
         }
 
     @database_operation(write=True)

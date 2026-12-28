@@ -36,6 +36,9 @@ class UpstreamLimitTests(unittest.TestCase):
     def test_endless_error_body_finishes_for_streaming_and_nonstreaming_requests(self):
         self.run_scenario("error_deadline")
 
+    def test_model_testing_and_discovery_do_not_wait_forever_on_heartbeats(self):
+        self.run_scenario("control_deadlines")
+
     def test_plain_group_and_mapping_preserve_retry_after_without_retry_storm(self):
         self.run_scenario("cooling_routes")
 

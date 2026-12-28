@@ -9,6 +9,7 @@ from pathlib import Path
 from flask import current_app, jsonify, make_response, render_template, request, url_for
 
 from ..utils.app_version import get_app_version
+from ..utils.blocking_io import blocking_io
 
 
 def is_local_management_request() -> bool:
@@ -23,49 +24,66 @@ def is_local_management_request() -> bool:
         return False
 
 
-def render_ui():
-    """读取构建清单，为明确的页面路由提供应用入口。"""
-    asset_root = Path(current_app.static_folder) / "app"
-    try:
-        manifest = json.loads((asset_root / "manifest.json").read_text(encoding="utf-8"))
-        entry = manifest["index.html"]
-        styles = list(entry.get("css", []))
-        imports = []
-        visited = set()
+@blocking_io
+def _read_ui_assets(asset_root: Path, templates):
+    """同一次原生线程任务中读取清单、展开入口依赖并检查去重后的资源路径。"""
+    asset_root = asset_root.resolve()
+    manifest = json.loads((asset_root / "manifest.json").read_text(encoding="utf-8"))
+    entry = manifest["index.html"]
+    styles = list(entry.get("css", []))
+    imports = []
+    visited = set()
 
-        def collect(key):
-            if key in visited:
-                return
-            visited.add(key)
-            chunk = manifest[key]
-            imports.append(chunk["file"])
-            styles.extend(chunk.get("css", []))
-            for dependency in chunk.get("imports", []):
-                collect(dependency)
-
-        for dependency in entry.get("imports", []):
+    def collect(key):
+        if key in visited:
+            return
+        visited.add(key)
+        chunk = manifest[key]
+        imports.append(chunk["file"])
+        styles.extend(chunk.get("css", []))
+        for dependency in chunk.get("imports", []):
             collect(dependency)
 
+    for dependency in entry.get("imports", []):
+        collect(dependency)
+
+    import_map = json.loads((asset_root / "importmap.json").read_text(encoding="utf-8"))
+    if not isinstance(import_map, dict) or not isinstance(import_map.get("imports"), dict):
+        raise ValueError("Invalid frontend import map")
+    assets = {entry["file"], *styles, *imports}
+    for target in import_map["imports"].values():
+        if not isinstance(target, str) or not target.startswith("/static/app/"):
+            raise ValueError("Invalid frontend import map target")
+        assets.add(target.removeprefix("/static/app/"))
+    for name in assets:
+        path = (asset_root / name).resolve()
+        if not path.is_relative_to(asset_root) or not path.is_file():
+            raise ValueError("Invalid frontend asset path")
+    return (
+        templates.get_template("app.html"),
+        import_map,
+        entry["file"],
+        tuple(dict.fromkeys(styles)),
+        tuple(dict.fromkeys(imports)),
+    )
+
+
+def render_ui():
+    """在请求上下文中生成 URL 并渲染页面。"""
+    try:
+        template, import_map, script, styles, imports = _read_ui_assets(
+            Path(current_app.static_folder) / "app", current_app.jinja_env
+        )
+
         def asset_url(name):
-            path = (asset_root / name).resolve()
-            if not path.is_relative_to(asset_root.resolve()) or not path.is_file():
-                raise ValueError("Invalid frontend asset path")
             return url_for("static", filename="app/" + name)
 
-        import_map = json.loads((asset_root / "importmap.json").read_text(encoding="utf-8"))
-        if not isinstance(import_map, dict) or not isinstance(import_map.get("imports"), dict):
-            raise ValueError("Invalid frontend import map")
-        for target in import_map["imports"].values():
-            if not isinstance(target, str) or not target.startswith("/static/app/"):
-                raise ValueError("Invalid frontend import map target")
-            asset_url(target.removeprefix("/static/app/"))
-
         html = render_template(
-            "app.html",
+            template,
             import_map=import_map,
-            script_url=asset_url(entry["file"]),
-            style_urls=[asset_url(name) for name in dict.fromkeys(styles)],
-            preload_urls=[asset_url(name) for name in dict.fromkeys(imports)],
+            script_url=asset_url(script),
+            style_urls=[asset_url(name) for name in styles],
+            preload_urls=[asset_url(name) for name in imports],
         )
         response = make_response(html)
     except (OSError, ValueError, KeyError, TypeError):

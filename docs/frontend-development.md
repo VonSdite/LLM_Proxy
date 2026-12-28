@@ -57,6 +57,8 @@ src/presentation/
 
 组件、状态、主题和交互约束以 `frontend/AGENTS.md` 及共享组件实现为准。
 
+`UiTable` 的单元格插槽接收 `row`、`value` 和从 0 开始的当前显示顺序 `index`。行标识仍由 `rowKey` 提供。`UiCombobox` 支持 `isOptionDisabled(value, currentValue)`，与候选项的 `disabled` 共同决定禁用状态。模型映射编辑器各行共享候选模型数组，按模型 ID 计数判断其他行是否已选用该项。
+
 `UiHelpPopover` 的 `prefix` 插槽可在问号前放置非交互内容，整个按钮共用悬停、聚焦和点按操作。请求明细与模型测试使用 `features/shared/FailureBadge.vue` 将失败标签放入该插槽。浮窗按纯文本显示错误，保留换行并支持长内容滚动。
 
 全局键盘焦点样式通过 `:where(...)` 提供低优先级的默认描边，组件的行高亮、内描边和焦点阴影优先。`UiSelect` 与 `UiDropdownMenu` 的当前选项使用整行背景提示焦点，`UiCombobox` 的输入焦点由容器边框和阴影提示；普通按钮与链接保留默认焦点描边。鼠标、键盘和触屏共用这些样式，弹层内的焦点提示保持在可见区域。
@@ -92,7 +94,7 @@ uv run python scripts/check_agent_model_limits.py
 npm --prefix frontend run test:e2e
 ```
 
-Playwright 使用 Chromium、中文环境、上海时区和减少动画设置。测试服务器以 test 模式启动，测试通过独立 API fixture 拦截 `/api/*` 请求，不写入真实用户配置、SSH 机器或数据库。未声明请求作为失败证据记录。
+Playwright 使用 `tsconfig.node.json` 解析配置和测试模块，保留 `@/*` 源码别名，第三方包按 Node.js 的包入口解析。浏览器测试使用 Chromium、中文环境、上海时区和减少动画设置。测试服务器以 test 模式启动，测试通过独立 API fixture 拦截 `/api/*` 请求，不写入真实用户配置、SSH 机器或数据库。未声明请求作为失败证据记录。
 
 已有获准的 Chrome CDP 实例时，可在 PowerShell 7 中指定地址；每个用例仍创建独立浏览器上下文：
 

@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import requests
+from gevent import Timeout
 
 from ..application.app_context import AppContext
 from ..config.provider_config import (
@@ -226,19 +227,21 @@ class ModelDiscoveryService:
                         "proxies": build_requests_request_proxies(proxy_settings),
                         "verify": verify_ssl,
                     }
-                    response = request_with_proxy_warning_retry(
-                        lambda: session.get(
-                            url,
-                            headers=headers,
-                            timeout=timeout_seconds,
-                            allow_redirects=False,
-                            **request_options,
-                        ),
-                        request_options=request_options,
-                        confirm_session=session,
-                        logger=self._logger,
-                        log_context=f"model_discovery_url={url}",
-                    )
+                    # 响应持续发送少量字节时，单次读取超时不足以推进候选端点。
+                    with Timeout(timeout_seconds, requests.Timeout("Model discovery deadline exceeded")):
+                        response = request_with_proxy_warning_retry(
+                            lambda: session.get(
+                                url,
+                                headers=headers,
+                                timeout=timeout_seconds,
+                                allow_redirects=False,
+                                **request_options,
+                            ),
+                            request_options=request_options,
+                            confirm_session=session,
+                            logger=self._logger,
+                            log_context=f"model_discovery_url={url}",
+                        )
                     if response.status_code >= 400:
                         candidate_errors.append(f"{url} returned {response.status_code}")
                         continue
