@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { providersApi, type ModelTestResult, type Provider } from '@/api/providers'
 import ProviderModels from '@/features/providers/ProviderModels.vue'
+import { modelTestErrorPreview } from '@/features/providers/modelTestHelp'
 import ModelPickerDialog from '@/features/shared/ModelPickerDialog.vue'
 import { UiSelect } from '@/components/ui'
 import { providerDraft } from '@/features/providers/provider'
@@ -26,6 +27,24 @@ function harness(values: Partial<Provider> = {}) {
   return { wrapper, provider }
 }
 describe('Provider 模型编辑', () => {
+  it.each([
+    ['The requested model "org/demo-chat" does not exist. Check the ID.', '模型不存在'],
+    ['The model demo-chat does not exist or you do not have access to it.', '模型不存在或无权访问'],
+    [
+      'Upstream returned success but no valid model output; check Provider API endpoint and source_format',
+      '上游未返回有效模型输出',
+    ],
+    ['Incorrect API key provided: example-key', 'API Key 无效'],
+    ['Rate limit exceeded. Retry later.', '请求触发限流'],
+    ["HTTPSConnectionPool(host='example.com', port=443): Read timed out.", '读取上游响应超时'],
+    ["HTTPSConnectionPool(host='example.com', port=443): Connect timed out.", '连接上游超时'],
+    ["HTTPConnectionPool(host='example.com', port=80): Connection refused", '上游拒绝连接'],
+    ['  HTTP 403 Forbidden  \r\nMore details', 'HTTP 403 Forbidden'],
+    ['  \n ', '未返回错误详情'],
+    [null, '未返回错误详情'],
+  ])('失败摘要保留关键原因 %s', (error, preview) => {
+    expect(modelTestErrorPreview(error)).toBe(preview)
+  })
   it('整理前保留输入顺序，显式整理时去空、去重、按名称排序并保留可见项', async () => {
     const { wrapper } = harness({
       model_list: [' b ', 'a', 'b', '', 'Z'],

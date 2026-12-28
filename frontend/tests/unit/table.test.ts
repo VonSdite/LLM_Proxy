@@ -16,6 +16,23 @@ const props = {
 }
 afterEach(() => vi.restoreAllMocks())
 describe('共享表格', () => {
+  it('仅合并指定行的相邻列，保留后续单元格和其他行', async () => {
+    const wrapper = mount(UiTable, {
+      props: {
+        ...props,
+        columns: [...props.columns, { key: 'info', label: '详情' }, { key: 'id', label: 'ID' }],
+        cellSpans: (row: object) => (props.rowKey(row) === 'a' ? { name: 2 } : undefined),
+      },
+    })
+    const first = wrapper.get('tbody tr')
+    expect(first.get('td').attributes('colspan')).toBe('2')
+    expect(first.findAll('td').map((cell) => cell.text())).toEqual(['Alpha', 'a'])
+    expect(wrapper.findAll('tbody tr')[1]!.findAll('td')).toHaveLength(3)
+    await wrapper.setProps({ cellSpans: undefined })
+    expect(first.findAll('td')).toHaveLength(3)
+    expect(first.get('td').attributes('colspan')).toBeUndefined()
+    wrapper.unmount()
+  })
   it('自适应宽度在上下限内填满容器，固定列及手动列不参与伸缩', () => {
     const columns: TableColumn[] = [
       { key: 'time', label: '时间', width: 156, minWidth: 156, fixed: true },

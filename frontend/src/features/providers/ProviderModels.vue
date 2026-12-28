@@ -435,6 +435,7 @@ async function test(ids: string[], bulk = false) {
       :rows="rows"
       :columns="columns"
       :row-key="(row) => row.id"
+      :cell-spans="(row) => (row.result?.available === false ? { result: 3 } : undefined)"
       selectable
       reorderable
       :reorder-disabled="disabled"

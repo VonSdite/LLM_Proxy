@@ -59,7 +59,9 @@ src/presentation/
 
 `UiTable` 的单元格插槽接收 `row`、`value` 和从 0 开始的当前显示顺序 `index`。行标识仍由 `rowKey` 提供。`UiCombobox` 支持 `isOptionDisabled(value, currentValue)`，与候选项的 `disabled` 共同决定禁用状态。模型映射编辑器各行共享候选模型数组，按模型 ID 计数判断其他行是否已选用该项。
 
-`UiHelpPopover` 的 `prefix` 插槽可在问号前放置非交互内容，整个按钮共用悬停、聚焦和点按操作。请求明细与模型测试使用 `features/shared/FailureBadge.vue` 将失败标签放入该插槽。浮窗按纯文本显示错误，保留换行并支持长内容滚动。
+`UiTable` 的可选 `cellSpans(row)` 按列键返回该行的合并列数。返回 `{ result: 3 }` 时，结果单元格向右合并相邻两列，仅渲染起始列插槽。返回 `undefined` 时各列独立显示。合并单元格不参与单列内容宽度测量。
+
+`UiHelpPopover` 的 `prefix` 和 `suffix` 插槽分别在问号前后放置非交互内容，整个按钮共用悬停、聚焦和点按操作。请求明细与模型测试共用 `features/shared/FailureBadge.vue`。模型测试失败时，结果、首字延迟和 TPS 合并显示失败标签与单行摘要。摘要通过 `preview` 传入，浮窗按纯文本显示完整错误，保留换行并支持长内容滚动。
 
 全局键盘焦点样式通过 `:where(...)` 提供低优先级的默认描边，组件的行高亮、内描边和焦点阴影优先。`UiSelect` 与 `UiDropdownMenu` 的当前选项使用整行背景提示焦点，`UiCombobox` 的输入焦点由容器边框和阴影提示；普通按钮与链接保留默认焦点描边。鼠标、键盘和触屏共用这些样式，弹层内的焦点提示保持在可见区域。
 

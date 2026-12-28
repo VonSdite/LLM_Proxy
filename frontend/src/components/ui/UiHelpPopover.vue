@@ -48,6 +48,7 @@ onBeforeUnmount(() => clearTimeout(timer))
       >
         <slot name="prefix" />
         <UiIcon name="help" :size="14" />
+        <slot name="suffix" />
       </button>
     </PopoverAnchor>
     <PopoverPortal>
@@ -93,6 +94,7 @@ onBeforeUnmount(() => clearTimeout(timer))
 }
 
 .ui-help--prefixed {
+  max-width: 100%;
   padding: 0;
 }
 

@@ -2,7 +2,7 @@
 import type { ModelTestResult } from '@/api/providers'
 import { UiBadge, UiHelpPopover } from '@/components/ui'
 import FailureBadge from '@/features/shared/FailureBadge.vue'
-import { modelTpsHelp, modelTtftHelp } from './modelTestHelp'
+import { modelTestErrorPreview, modelTpsHelp, modelTtftHelp } from './modelTestHelp'
 defineProps<{ result?: ModelTestResult; loading?: boolean; compact?: boolean }>()
 </script>
 <template>
@@ -11,6 +11,7 @@ defineProps<{ result?: ModelTestResult; loading?: boolean; compact?: boolean }>(
   <FailureBadge
     v-else-if="!result.available"
     label="模型测试失败原因"
+    :preview="modelTestErrorPreview(result.error)"
     :summary="result.response_model ? `响应模型：${result.response_model}` : undefined"
     :message="result.error?.trim() || '上游未返回详细错误，请检查地址、认证与代理后重试。'"
   />

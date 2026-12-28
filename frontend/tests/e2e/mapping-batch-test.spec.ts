@@ -69,7 +69,7 @@ test('映射多选测试逐行执行，仅锁定当前目标', async ({ page }) 
             first_token_latency_ms: null,
             tps: null,
             response_model: null,
-            error: model === 'claude-sonnet-4-6' ? 'Upstream authentication failed' : null,
+            error: model === 'claude-sonnet-4-6' ? 'Rate limit exceeded.\nRetry in 30s.' : null,
           },
         ],
       },
@@ -77,10 +77,13 @@ test('映射多选测试逐行执行，仅锁定当前目标', async ({ page }) 
   })
   await batch.click()
   await expect(dialog.getByText('失败', { exact: true })).toHaveCount(2)
-  await expect(dialog).not.toContainText('Upstream authentication failed')
   const failures = dialog.getByRole('button', { name: '模型测试失败原因' })
+  await expect(failures.first().getByText('请求触发限流')).toBeVisible()
+  await expect(failures.last().getByText('未返回错误详情')).toBeVisible()
   await failures.first().focus()
-  await expect(page.locator('.ui-help-content')).toContainText('Upstream authentication failed')
+  await expect(page.locator('.ui-help-content')).toContainText(
+    'Rate limit exceeded.\nRetry in 30s.',
+  )
   await page.keyboard.press('Escape')
   await failures.last().focus()
   await expect(page.locator('.ui-help-content')).toContainText('上游未返回详细错误')

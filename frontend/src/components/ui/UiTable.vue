@@ -4,7 +4,9 @@ import {
   getCoreRowModel,
   getSortedRowModel,
   useVueTable,
+  type Cell,
   type ColumnSizingState,
+  type Row,
   type SortingState,
 } from '@tanstack/vue-table'
 import type { TableColumn, TableSort } from './types'
@@ -21,6 +23,7 @@ const props = withDefaults(
     rows: T[]
     columns: TableColumn[]
     rowKey: (row: T) => string
+    cellSpans?: (row: T) => Record<string, number> | undefined
     selected?: string[]
     selectable?: boolean
     sort?: TableSort
@@ -240,6 +243,24 @@ const table = useVueTable({
   },
   enableSortingRemoval: false,
 })
+function bodyCells(row: Row<T>): (Cell<T, unknown> & { colspan?: number })[] {
+  const cells = row.getVisibleCells()
+  const spans = props.cellSpans?.(row.original)
+  if (!spans) return cells
+
+  // 只在当前行合并相邻单元格，保留表头列宽和 TanStack 的单元格缓存。
+  const visible = []
+  for (let index = 0; index < cells.length; index++) {
+    const cell = cells[index]!
+    const span = spans[cell.column.id] ?? 1
+    if (Number.isInteger(span) && span > 1) {
+      const colspan = Math.min(span, cells.length - index)
+      visible.push({ ...cell, colspan })
+      index += colspan - 1
+    } else visible.push(cell)
+  }
+  return visible
+}
 const fittedWidths = computed(() =>
   fitColumnWidths(
     layoutColumns.value.map((column) =>
@@ -451,8 +472,9 @@ function columnWidth(id: string, size: number) {
               />
             </td>
             <td
-              v-for="cell in row.getVisibleCells()"
+              v-for="cell in bodyCells(row)"
               :key="cell.id"
+              :colspan="cell.colspan"
               :class="{
                 'ui-table-right': columnsById.get(cell.column.id)?.align === 'right',
               }"
@@ -460,7 +482,7 @@ function columnWidth(id: string, size: number) {
               <div
                 class="ui-table-cell-content"
                 :data-content-column="
-                  adaptive && columnsById.get(cell.column.id)?.fitContent
+                  adaptive && !cell.colspan && columnsById.get(cell.column.id)?.fitContent
                     ? cell.column.id
                     : undefined
                 "

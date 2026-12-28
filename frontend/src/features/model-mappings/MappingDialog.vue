@@ -343,6 +343,9 @@ const dirty = useDraftChanges(() => ({
         :rows="targets"
         :columns="columns"
         :row-key="(target) => String(target.key)"
+        :cell-spans="
+          (target) => (testResults.get(target.key)?.available === false ? { result: 3 } : undefined)
+        "
         selectable
         reorderable
         :reorder-disabled="busy"

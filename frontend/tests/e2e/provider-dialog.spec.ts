@@ -61,14 +61,14 @@ test('模型测试按行锁定，其他行可编辑和测试，拖动后结果�
   expect(fixture.unexpected).toEqual([])
 })
 
-test('模型结果分列，悬停失败标签或问号查看原因，操作列保持紧凑', async ({ page }) => {
+test('模型测试失败时单行预览原因，悬停可读全文，重试成功后恢复性能列', async ({ page }) => {
   await mockAdmin(page)
   let attempt = 0
   const error =
-    "The requested model does not exist. Please check the 'model' parameter.\n" +
+    "The requested model requires a different API endpoint. Please check the 'model' parameter.\n" +
     'model-'.repeat(24)
   await page.route('**/api/providers/test-models', async (route) => {
-    const success = ++attempt === 1
+    const success = ++attempt !== 2
     await route.fulfill({
       json: {
         results: [
@@ -104,15 +104,22 @@ test('模型结果分列，悬停失败标签或问号查看原因，操作列�
   await expect(rows.nth(0).getByRole('cell', { name: '1746.64 ms', exact: true })).toBeVisible()
   await expect(rows.nth(0).getByRole('cell', { name: '59.12 tok/s', exact: true })).toBeVisible()
   const row = rows.nth(1)
+  const retry = row.getByRole('button', { name: '测试', exact: true })
   const height = (await row.boundingBox())!.height
-  await row.getByRole('button', { name: '测试', exact: true }).click()
+  const actionX = (await retry.boundingBox())!.x
+  await retry.click()
   const failure = row.getByRole('button', { name: '模型测试失败原因' })
-  await expect(failure).toHaveText('失败')
+  const preview = failure.getByText('The requested model')
+  await expect(preview).toHaveText(error.split('\n')[0]!)
+  await expect(preview).toHaveCSS('text-overflow', 'ellipsis')
+  expect(await preview.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true)
   await expect(row).not.toContainText(error)
   expect((await row.boundingBox())!.height).toBe(height)
+  expect((await retry.boundingBox())!.x).toBe(actionX)
   const popover = page.locator('.ui-help-content')
-  for (const trigger of [failure.getByText('失败'), failure.locator('svg')]) {
+  for (const trigger of [failure.getByText('失败'), failure.locator('svg'), preview]) {
     await trigger.hover()
+    await expect(popover).toContainText('响应模型：model')
     await expect(popover).toContainText(error)
     await expect(popover).toBeInViewport()
     expect(await popover.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
@@ -121,6 +128,10 @@ test('模型结果分列，悬停失败标签或问号查看原因，操作列�
     await page.keyboard.press('Escape')
     await expect(popover).toHaveCount(0)
   }
+  await retry.click()
+  await expect(failure).toHaveCount(0)
+  await expect(row.getByRole('cell', { name: '1746.64 ms', exact: true })).toBeVisible()
+  await expect(row.getByRole('cell', { name: '59.12 tok/s', exact: true })).toBeVisible()
   await expect(dialog.getByRole('button', { name: '模型测试详情' })).toHaveCount(0)
   await dialog.getByRole('checkbox', { name: '选择 1', exact: true }).click()
   const selection = dialog.getByRole('region', { name: '批量操作' })
