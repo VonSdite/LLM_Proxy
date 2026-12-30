@@ -287,21 +287,20 @@ class ApiKeyManagementTests(unittest.TestCase):
     def test_api_key_permissions_support_oauth_models(self) -> None:
         model_catalog = ModelCatalogService(
             self.ctx,
-            codex_oauth_service=FakeOAuthModelService(("gpt-5-codex",)),
-            claude_oauth_service=FakeOAuthModelService(("claude-sonnet-4-5",)),
+            codex_oauth_service=FakeOAuthModelService(("gpt-5-codex", "gpt-text")),
         )
         service = ApiKeyService(self.ctx, self.api_key_repository, model_catalog)
 
         created = service.create_api_key(
             name="client-a",
-            model_permissions=["gpt-5-codex", "claude-sonnet-4-5"],
+            model_permissions=["gpt-5-codex", "gpt-text"],
         )
 
         self.assertIn("gpt-5-codex", service.get_available_models())
-        self.assertIn("claude-sonnet-4-5", service.get_available_models())
-        self.assertEqual(["gpt-5-codex", "claude-sonnet-4-5"], created["model_permissions"])
+        self.assertIn("gpt-text", service.get_available_models())
+        self.assertEqual(["gpt-5-codex", "gpt-text"], created["model_permissions"])
         self.assertTrue(service.can_api_key_access_model(created, "gpt-5-codex"))
-        self.assertTrue(service.can_api_key_access_model(created, "claude-sonnet-4-5"))
+        self.assertTrue(service.can_api_key_access_model(created, "gpt-text"))
 
     def test_api_key_token_limit_must_be_at_least_one_k(self) -> None:
         with self.assertRaises(ValueError):

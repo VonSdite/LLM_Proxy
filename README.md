@@ -22,7 +22,7 @@
 <a href="https://github.com/VonSdite/LLM_Proxy/network/members">
   <img alt="GitHub Forks" src="https://img.shields.io/github/forks/VonSdite/LLM_Proxy?style=flat-square&logo=github">
 </a>
-<img alt="Version" src="https://img.shields.io/badge/version-3.1.2-2f80ed?style=flat-square">
+<img alt="Version" src="https://img.shields.io/badge/version-3.1.3-2f80ed?style=flat-square">
 <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white">
 <img alt="Vue 3" src="https://img.shields.io/badge/Vue-3-42b883?style=flat-square&logo=vuedotjs&logoColor=white">
 
@@ -178,7 +178,7 @@ npm --prefix frontend run dev
 - 服务默认监听 `127.0.0.1`；开放局域网或公网访问时，请配置强管理密码、下游 API Key 与合适的网络访问控制。
 - `config.yaml`、OAuth 认证文件、SQLite 数据库、Trace 日志和 LLM 数据记录均可能包含敏感内容，应限制文件访问并避免提交到版本库。
 - 公网 HTTPS 上游建议设置 `verify_ssl: true`。
-- 安全脱敏采用规则型假名化，适用边界与覆盖范围见 [完整使用手册](docs/user-guide.md#7-安全脱敏)。
+- 安全脱敏使用本地规则和增量缓存，普通回复正文自动还原，工具参数和错误不还原。限制见 [完整使用手册](docs/user-guide.md#7-安全脱敏)。
 - 请仅在获得授权的前提下访问上游账号与 API，并遵守对应服务条款。
 
 ## 🤝 参与贡献

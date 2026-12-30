@@ -88,18 +88,20 @@ downstream request
   -> optional model mapping strategy target selection
   -> resolve route model key to upstream model id
   -> strip downstream Authorization from upstream headers
+  -> optional scoped privacy scan and client header filtering
   -> auth header resolve (api_key or auth_group + auth_entry)
-  -> optional outbound privacy desensitization
   -> header_hook
   -> translator.translate_request()
   -> request_guard
-  -> usage request enrichment / provider protocol signing
+  -> usage request enrichment
+  -> optional final payload and header review
+  -> provider protocol signing
   -> executor
   -> decoder
   -> raw upstream usage collector
   -> translator.translate_nonstream_response() or translate_stream_event()
   -> response_guard
-  -> optional outbound privacy restore
+  -> optional restoration of display text only
   -> encoder
   -> prefetch first non-empty encoded downstream bytes (stream only)
   -> downstream response
@@ -119,7 +121,7 @@ decoder
   -> source protocol native stream accumulator
   -> complete source-to-target response translator
   -> response_guard
-  -> optional outbound privacy restore
+  -> optional restoration of display text only
   -> JSON encoder
   -> downstream response
 ```
@@ -136,14 +138,14 @@ decoder
 - 普通 Provider 的最大尝试次数耗尽后返回结构化 `502` 错误响应
 - Provider 与模型测试使用协作退避，基准等待为 0.5、1、2 秒逐次翻倍，加最多 25% 的抖动，单次退避最多 30 秒。单凭据的有效 `Retry-After` 不超过 30 秒时至少等待该时长，超过 30 秒时返回当前错误；Auth Group 先结算条目冷却，再退避选择凭据
 - HTTP transport 先接收响应头；`HTTP >= 400` 正文最多读取 1 MiB、5 秒，Provider 配置更短读取超时时采用较小值。达到边界时关闭上游并生成错误摘要，保留 HTTP 状态与 `Retry-After`；成功响应继续按原协议消费
-- Codex / Claude OAuth 提交前的 transport 异常会记录当前认证文件失败并尝试下一个候选认证文件
+- Codex OAuth 提交前的 transport 异常会记录当前认证文件失败并尝试下一个候选认证文件
 - 提交后的 transport 异常会编码为当前下游协议的流内错误事件，当前请求不执行透明重试
 - 目标协议终止事件已经发出时，后续 HTTP framing 异常保持当前流的逻辑完成状态
 - 客户端取消会关闭上游响应并释放请求占用的运行时资源；已采集的 usage 以 `known` 或 `partial` 状态记录，未采集到 usage 的请求以 `unknown` 状态记录
 
 模型映射在进入具体 Provider 或 OAuth 代理前增加一层目标策略选择：
 
-- 每个映射 ID 对应一个或多个 Provider、Codex OAuth 文本或图片、Claude OAuth 文本目标
+- 每个映射 ID 对应一个或多个 Provider、Codex OAuth 文本或图片目标
 - `highest_priority` 是缺省策略；每次请求都选择当前正常候选中优先级最高的目标，高优先级目标恢复后自动切回
 - `sticky_failover` 保存当前成功目标；该目标保持正常候选状态时，后续请求继续使用它
 - 目标按优先级从高到低选择，同优先级按配置顺序选择；未提供策略或策略为空时使用 `highest_priority`
@@ -189,7 +191,7 @@ decoder
   - 每次请求按客户端 IP 查询已登记用户；Chat 白名单开启时要求用户存在且 whitelist_access_enabled=1，关闭时允许未登记 IP，已登记用户仍执行模型权限检查
   - 启用 API Key 管理时，已登记用户的最终模型权限为用户权限与 key 权限的交集；白名单关闭的未登记 IP 仅受 key 权限约束
   - 处理 `/v1/images/generations` 与 `/v1/images/edits`，图片模型使用 Codex OAuth 图片模型目录和默认图片模型
-  - 对模型映射 ID 执行配置的目标选择策略，并在目标自身候选耗尽后切换 Provider、Codex OAuth 或 Claude OAuth 文本目标
+  - 对模型映射 ID 执行配置的目标选择策略，并在目标自身候选耗尽后切换 Provider、Codex OAuth 文本目标
   - 构造标准错误体
 - `DataPlaneCors`
   - 只为 `/v1/*` 数据平面添加 CORS 响应头
@@ -227,7 +229,7 @@ decoder
   - 导入请求明细时按明细业务字段识别重复行；导入日聚合统计时按日期、IP、请求模型、映射目标模型和响应模型累加数值
 - `LLMRecordingService` / `llm_record_builder`
   - 在准入后的三种对话路由创建有界输入快照，并随最终下游响应采集输出字节
-  - 从普通 Provider、Codex OAuth 和 Claude OAuth 的实际发送请求体取得真实模型 ID，从原始上游响应取得实际响应模型，并记录最终上游调用的 `upstream_protocol`
+  - 从普通 Provider、Codex OAuth 的实际发送请求体取得真实模型 ID，从原始上游响应取得实际响应模型，并记录最终上游调用的 `upstream_protocol`
   - 使用独立有界原生队列和单个专用原生线程完成协议聚合、提示词去重、JSON 序列化、原子提示词写入和 JSONL 分片
   - 以 `capture_status` 和 `capture_issues` 区分完整、失败、中断、解析失败、采集截断与明确部分采集
   - 配置按请求快照；队列或磁盘失败不影响代理响应，正常退出排空队列
@@ -242,7 +244,7 @@ decoder
 - `ModelCatalogService`
   - 汇总模型权限控制平面的可选模型目录
   - Provider 模型从配置中的 `providers[].model_list` 读取，继续包含已禁用 Provider 的模型
-  - OAuth 模型从 Codex / Claude OAuth 服务读取当前可用模型目录，Codex 图片模型同时进入权限目录
+  - OAuth 模型从 Codex OAuth 服务读取当前可用模型目录，Codex 图片模型同时进入权限目录
   - 生效的模型映射 ID 进入用户与 API Key 权限可选目录
   - 权限同步使用包含全部已定义映射 ID 的保留目录，关闭总开关时不删除已保存权限
   - 供用户模型权限与 API Key 模型权限的选择、保存校验、展示计数和同步清理共用
@@ -251,13 +253,13 @@ decoder
 - `ModelMappingService`
   - 校验映射 ID 和目标模型范围；映射 ID 可以与 OAuth 文本或图片模型 ID 重名
   - 维护缺省 `highest_priority` 与可选 `sticky_failover` 策略、优先级、可恢复故障冷却、长期不可用自动禁用、故障兜底和跨重启当前目标
-  - 自定义映射 ID 的路由优先级高于 Provider、Codex OAuth 和 Claude OAuth；同名 OAuth 模型由自定义映射接管
+  - 自定义映射 ID 的路由优先级高于 Provider、Codex OAuth；同名 OAuth 模型由自定义映射接管
 - `ModelMappingRepository`
   - 在 SQLite 中事务持久化映射定义、选择策略、目标配置、目标运行状态和当前目标
   - 模型存在性按主键查询，权限目录仅读取映射 ID。单条路由和管理列表在一次读事务中读取定义、目标与运行状态，列表查询次数与映射数量无关
-  - `SelectedModelMappingTarget` 携带同一快照中的目标和映射级脱敏开关。请求回退到其他目标时，已生效的映射级保护持续到请求结束
+  - `SelectedModelMappingTarget` 携带所选目标及映射与目标合并后的脱敏标志。请求回退到其他目标时，已经生效的保护持续到请求结束
 - `OAuthController`
-  - 暴露 Codex / Claude OAuth 登录、回调提交、认证文件列表、启停、JSON/ZIP 导入、ZIP 导出、归档删除与 Codex 配额刷新接口
+  - 暴露 Codex OAuth 登录、回调提交、认证文件列表、启停、JSON/ZIP 导入、ZIP 导出、归档删除与 Codex 配额刷新接口
   - 暴露 Codex 文本模型、图片模型、默认图片模型和添加内置模型目录接口
 - `CodexOAuthService`
   - 生成 Codex OAuth PKCE 授权链接，使用本机回调地址、S256 和客户端来源标识。授权码通过表单提交，令牌刷新使用 JSON 并区分到期刷新和认证错误恢复
@@ -279,20 +281,13 @@ decoder
   - 从配置层模型目录读取内置 Codex 文本模型和图片模型 ID；添加内置模型只把缺失的内置 ID 加回本地目录，保留用户自行添加的模型 ID
   - 按本地模型目录、人工禁用状态、持久化额度禁用、认证失败状态和最近成功认证文件提供 Codex 请求候选账号
   - 认证文件进入新的粘滞使用段时先查询一次配额；查询失败不阻断模型请求，确认额度耗尽时跳过该认证文件
-- `ClaudeOAuthService`
-  - 生成 Claude OAuth PKCE 授权链接
-  - 使用回调 URL 或手动粘贴的 `code#state` 换取 token 并写入本地认证文件
-  - 列出、JSON/ZIP 导入、ZIP 导出和归档删除 `data/oauth/claude/*.json`
-  - 维护本地手动 Claude OAuth 模型目录
-  - 持久化认证文件人工禁用状态与最近一次模型代理状态
-  - 按本地模型目录、人工禁用状态、认证失败状态和最近成功认证文件提供 Claude 请求候选账号
-  - token 交换与 token 刷新遇到代理风险确认页时，会走统一自动确认重试流程
 - `CodexProxyService`
   - 代理下游直接使用的 Codex 普通模型名
   - 使用 `data/oauth/codex/*.json` 中的 OAuth access token 请求 Codex backend
   - 通过 HTTP Responses / SSE 处理原生 Codex 请求，透传轮次、窗口、线程和流排除字段，保留客户端的并行工具选项、加密输出和 Lite 标记。客户端为已识别的 Codex 工具时保留其 User-Agent，其他请求使用代理版本标识。上游认证头来自候选 OAuth 账号
   - `src/presentation/codex_request.py` 在客户端鉴权后解码 Responses 和 Compact 请求中的单帧 Zstandard JSON。解码使用原生线程池，限制传输和解压大小各 256 MiB、窗口 128 MiB，向上游转发 JSON 时清除压缩标记
   - `src/translators/codex_images.py` 识别顶层和 `additional_tools` 中的客户端生图工具，包括命名空间、独立函数及 Code Mode 的 `exec` 声明。Lite 请求保留协议标记、工具声明位置和推理上下文，工具执行和图片保存由客户端负责。
+  - 启用安全脱敏时，Codex 会话标识按调用身份和所选账号转换为不含原文的稳定标识，两个会话请求头与 `prompt_cache_key` 共用同一结果
   - 会话标识优先采用 `prompt_cache_key`，其后采用 `Session-Id`、`Session_id`、`Thread-Id` 或 Claude metadata 中的 session；缺少标识时为当前请求生成 UUID，账号切换和认证重试复用同一标识
   - 上游 `prompt_cache_key`、`Session-Id` 和 `Session_id` 使用同一会话标识，`X-Codex-Routing-Hint` 采用最终上游模型和服务档位
   - `service_tier=fast` 规范化为 `priority`，同时支持 `ultrafast`；保留搜索来源 include 和 `stream_options.reasoning_summary_delivery`
@@ -304,7 +299,7 @@ decoder
   - schema 处理覆盖 namespace 中的工具、已知 schema 关键字位置、不支持的正则和至少八个互异纯常量分支的枚举；默认值、业务枚举数据、整数声明和含额外校验的分支保留原值
   - Chat 使用 `reasoning_details` 携带完整加密推理项；Claude 使用 `codex#` 标记的 thinking signature 携带完整推理项，解码仅在 Codex 请求路径生效
   - `CodexResponseAdapter` 收集 output item、补齐终态响应缺少的 output、还原标识并记录成功响应的推理历史；Chat 与 Claude 流式响应支持只含终态 output 的上游返回
-  - `CodexReasoningCache` 按下游 API Key ID 或 IP、最终模型、OAuth 认证文件与账号、协议和脱敏模式隔离；系统指令、工具定义及完整消息历史前缀一致时补齐客户端遗漏的加密推理项
+  - `CodexReasoningCache` 按下游 API Key ID、注册用户 ID 或 IP、最终模型、OAuth 认证文件与账号、协议和脱敏模式隔离；系统指令、工具定义及完整消息历史前缀一致时补齐客户端遗漏的加密推理项
   - 推理缓存采用进程内有界 LRU，保留一小时，最多 512 项和 8 MiB，单项最多 1 MiB；服务重启后缓存清空
   - 上游明确拒绝推理密文或签名时，清除对应范围缓存并在同一账号上重试一次，仅移除 reasoning 历史；脱敏处理保留签名密文及关联 ID
   - `/v1/responses/compact` 使用独立的 JSON 请求与返回窗口，保留上游完整 output，复用鉴权、模型权限、额度检查、认证刷新、账号切换及用量日志；模型映射仅选择具备 Codex OAuth 压缩能力的目标
@@ -317,15 +312,6 @@ decoder
   - 按首个非空目标协议字节区分流提交前后的 transport 失败
   - 流提交后的 transport 失败会发送下游协议错误事件并记录当前认证文件失败
   - 缺少 `response.completed` 或 `response.done` 的 EOF 按未完成流处理
-  - 客户端取消会关闭上游响应；下游已提交时记录带 `usage_status` 的请求统计，认证文件成功或失败状态保持不变
-- `ClaudeProxyService`
-  - 代理下游直接使用的 Claude 普通模型名
-  - 使用 `data/oauth/claude/*.json` 中的 OAuth access token 请求 Anthropic Messages
-  - 按 CPA / CLIProxyAPI 请求方式补齐 Claude Code OAuth headers，并在存在 billing header 时重签 `cch`
-  - 将每个认证文件最近一次数据面成功或失败结果写回 OAuth 状态
-  - 按首个非空目标协议字节区分流提交前后的 transport 失败
-  - 流提交后的 transport 失败会发送下游协议错误事件并记录当前认证文件失败
-  - 缺少 `message_stop` 的 EOF 按未完成流处理
   - 客户端取消会关闭上游响应；下游已提交时记录带 `usage_status` 的请求统计，认证文件成功或失败状态保持不变
 - `ProviderManager`
   - 在独立容器中构建 `provider/model -> provider`、只读视图和排序后的模型目录。全部 Provider 构建成功后一次发布注册表，构建期间和失败时保留当前注册表
@@ -341,7 +327,7 @@ decoder
 - `ProxyService`
   - 组装整条代理链路
   - 根据当前请求所处接口选择 translator 和 encoder
-  - Provider 开启 `safe_desensitization_enabled`（或请求经开启脱敏的模型映射路由，`force_safe_desensitization` 生效）时，先把请求体中的常见敏感信息替换为请求级占位符，并在下游响应编码前恢复占位符；同时剔除不应转发上游的凭据类客户端请求头（Cookie、x-api-key 等）
+  - Provider 开启 `safe_desensitization_enabled`（或请求经开启脱敏的模型映射路由，`force_safe_desensitization` 生效）时，按请求作用域识别敏感区间，仅透传必要的协议头。协议转换与 Hook 处理后复核最终报文，服务端认证头按当前选中的凭据注入，恢复仅针对下游展示正文
   - Provider 开启 `force_upstream_stream` 且下游非流式时，强制上游请求使用流式并选择聚合响应路径
   - 在下游流提交前管理 Provider 上游 transport 失败和原生流聚合失败的最大尝试次数
   - 聚合失败时重新选择 Auth Entry，并把推断出的尝试状态提供给 Hook 重试上下文和 Auth Group 运行态
@@ -350,7 +336,7 @@ decoder
 - `ProxyResponseBuilder`
   - 构建非流式响应和流式响应
   - 将强制上游流式场景的上游事件聚合为完整 source payload，再依次执行 response translation、`response_guard` 和非流式编码
-  - 在响应编码前执行请求级安全脱敏占位符恢复
+  - 仅恢复下游展示文本。流式逻辑通道按 Chat choice、Responses item 与输出及内容索引、Messages 内容块 index 隔离，最多保留 128 路短尾部
   - 在中间尝试传播聚合错误，在最后一次尝试按目标协议构造结构化 `502` 响应
   - 预取首个非空目标协议字节并建立流提交边界
   - 跟踪协议终止事件、上游 transport 失败和客户端取消
@@ -489,18 +475,16 @@ route family 直接决定当前请求的下游接口协议：
 OAuth 模型是数据平面的例外路由：
 
 - Provider 配置模型仍使用 `{provider}/{model}` key
-- Codex / Claude OAuth 模型使用原始模型名，例如 `gpt-5.3-codex`、`claude-sonnet-4-5`
+- Codex OAuth 模型使用原始模型名，例如 `gpt-5.3-codex`
 - Codex OAuth 图片模型使用原始模型名，例如 `gpt-image-2.5-sunburst`
-- 模型映射 ID 使用原始 ID，不增加 Provider 前缀；它可以映射 Provider、Codex OAuth 文本、Codex OAuth 图片和 Claude OAuth 文本模型，并可用于对应的 Chat、Responses、Messages 和 Images API
+- 模型映射 ID 使用原始 ID，不增加 Provider 前缀；它可以映射 Provider、Codex OAuth 文本、Codex OAuth 图片模型，并可用于对应的 Chat、Responses、Messages 和 Images API
 - 用户模型权限和 API Key 模型权限的可选目录同时包含 Provider 模型和当前可用 OAuth 模型
 - 权限字段保存显式列表时，Provider 模型保存 `{provider}/{model}`，OAuth 模型保存原始模型名
-- `ProxyController` 先查自定义模型映射目录，再查 Provider、Codex OAuth 和 Claude OAuth；同名 OAuth 模型由自定义映射优先接管
+- `ProxyController` 先查自定义模型映射目录，再查 Provider、Codex OAuth；同名 OAuth 模型由自定义映射优先接管
 - `/v1/models` 对 Codex OAuth 暴露普通模型名，`provider_name` 固定为 `codex`
 - `/v1/models` 对 Codex OAuth 图片模型暴露 `target_formats=["openai_images"]` 与 `capabilities=["image_generation"]`
-- `/v1/models` 对 Claude OAuth 暴露普通模型名，`provider_name` 固定为 `claude`
 - Codex OAuth 代理复用 translator registry，把下游 `openai_chat` / `openai_responses` / `claude_chat` 转成 Codex backend 的 Responses 请求
 - Codex OAuth 图片请求分别转发到 `/backend-api/codex/images/generations` 和 `/backend-api/codex/images/edits`，使用 `openai_images` 协议记录实际请求与响应型号
-- Claude OAuth 代理复用 translator registry，把下游 `openai_chat` / `openai_responses` / `claude_chat` 转成 Anthropic Messages 请求
 
 `OPTIONS /v1/*` 由表现层 CORS 钩子直接返回 `204`，用于支持浏览器、Obsidian 插件等第三方应用的跨域预检，不进入 provider lookup、白名单校验或上游代理链路。实际 `/v1/*` 响应也会附加 CORS 响应头；后台 `/api/*` 和管理页面不开放跨域。
 
@@ -603,7 +587,7 @@ OAuth 模型是数据平面的例外路由：
   - `direct` 会绕开进程环境代理，`system` 会使用进程环境代理，`custom` 会读取 `oauth.proxy`
 - `oauth.proxy`
   - 保存后立即影响 OAuth 控制平面请求
-  - 用于 Codex / Claude OAuth token 交换、token 刷新、Codex 配额查询与 OAuth 数据面代理
+  - 用于 Codex OAuth token 交换、token 刷新、Codex 配额查询与 OAuth 数据面代理
   - 仅在 `oauth.proxy_mode=custom` 且非空时生效，`custom` 空值按直连执行
   - 自定义代理 URL 中 userinfo 的账号密码会在保存时规范化转义
 - `oauth.verify_ssl`
@@ -645,7 +629,7 @@ OAuth 模型是数据平面的例外路由：
   - 待写队列上限为 256 条及 64 MiB，使用原生锁协调请求侧入队与写入侧出队
   - 每个目录持有独立分片写入状态和最多 1024 项提示词引用缓存；服务实例标识避免重启覆盖既有文件
 - `ModelCatalogService`
-  - 每次用户 / API Key 权限管理读取当前 Provider 配置模型和 Codex / Claude OAuth 可用模型
+  - 每次用户 / API Key 权限管理读取当前 Provider 配置模型和 Codex OAuth 可用模型
   - Codex OAuth 图片模型和普通 OAuth 模型使用同一显式权限列表语义
   - 不缓存模型目录，OAuth 模型变化后管理端重新加载即可出现在权限选择列表
 - `ModelMappingService`
@@ -661,19 +645,12 @@ OAuth 模型是数据平面的例外路由：
   - 在 `data/oauth/codex/.state/auth_files.json` 持久化认证文件人工禁用状态、额度禁用截止时间、配额、最近一次模型代理状态、最近成功认证文件和七天用量窗口基线
   - 进程内记录当前粘滞认证文件和主动用量刷新限频；认证文件首次进入粘滞使用段时同步刷新额度起点，成功请求后延迟 60 秒刷新终点，持续使用时最多每 10 分钟刷新一次
   - 在 `data/oauth/codex/models.json`、`data/oauth/codex/image_models.json` 和 `data/oauth/codex/image_settings.json` 持久化本地文本模型目录、图片模型目录和默认图片模型
-- `ClaudeOAuthService`
-  - 每次 token / models 请求读取当前 `oauth.proxy_mode`、`oauth.proxy` 与 `oauth.verify_ssl`
-  - 维护 OAuth PKCE 临时会话
-  - 认证文件保存在 `data/oauth/claude/`
-  - 在 `data/oauth/claude/.state/auth_files.json` 持久化认证文件人工禁用状态、最近一次模型代理状态与最近成功认证文件
 - `CodexProxyService`
   - 每次 Codex 数据面请求读取当前 `oauth.proxy_mode`、`oauth.proxy` 与 `oauth.verify_ssl`
   - 标准 Responses 请求按客户端工具、模型、账号计划和默认图片模型决定是否补齐 `image_generation` 工具
   - 独立 Images 请求直接使用指定或默认的图片模型，允许文本模型目录为空，按返回的图片模型和用量更新统计
   - 使用内置日期化价格快照按响应模型优先估算单次 API 美元等价费用；未知模型或不完整 Token 用量不产生费用值
   - 当前价格快照日期为 `2026-12-13`，数据源为 OpenAI 官方 API 价格表，内置数据位于 `src/config/openai_model_catalog.json`
-- `ClaudeProxyService`
-  - 每次 Claude 数据面请求读取当前 `oauth.proxy_mode`、`oauth.proxy` 与 `oauth.verify_ssl`
 
 #### 内置 HTTP 监听切换
 
@@ -707,7 +684,7 @@ Application 在独立停止事件上等待；切换期间复用 Flask 应用、�
 
 ### 3.3 Control-Plane Model Mapping Management
 
-模型映射页始终提供顶层 `模型映射` 导航项。页面按映射级启用状态展示“已启用”和“已禁用”表格，支持组内拖拽排序、复制、勾选导出、勾选批量删除和映射级启停。批量删除使用行内二次确认，并在确认后一次删除选中的映射。复制项插入到源映射下方，只复制映射定义，不复制当前目标、冷却和自动禁用等运行状态。弹窗维护映射 ID、目标选择策略、故障冷却秒数和目标列表；目标模型通过可搜索下拉选择，并可设置优先级、启用状态、拖拽顺序或删除。选择策略、优先级和故障冷却使用统一的说明卡片，支持悬停、点击、键盘焦点、关闭按钮和视口自动定位；选择策略说明两种策略，优先级说明排序和兜底规则，故障冷却说明临时冷却、自动禁用和请求级切换规则。人工禁用和自动禁用目标都显示“禁用”标签；人工禁用提示显示“手动禁用”，自动禁用提示展示最近一次失败的状态码和错误内容。重新启用并保存映射会清除该目标的运行故障状态。目标模型候选包含当前已启用 Provider 的运行时模型、Codex OAuth 文本和图片本地模型目录、Claude OAuth 本地模型目录；已禁用 Provider 的模型不进入候选。导入模型映射时保留当前目录中不存在的目标模型 ID，并在页面中标记为不可用。
+模型映射页始终提供顶层 `模型映射` 导航项。页面按映射级启用状态展示“已启用”和“已禁用”表格，支持组内拖拽排序、复制、勾选导出、勾选批量删除和映射级启停。批量删除使用行内二次确认，并在确认后一次删除选中的映射。复制项插入到源映射下方，只复制映射定义，不复制当前目标、冷却和自动禁用等运行状态。弹窗维护映射 ID、目标选择策略、故障冷却秒数和目标列表；目标模型通过可搜索下拉选择，并可设置优先级、启用状态、拖拽顺序或删除。选择策略、优先级和故障冷却使用统一的说明卡片，支持悬停、点击、键盘焦点、关闭按钮和视口自动定位；选择策略说明两种策略，优先级说明排序和兜底规则，故障冷却说明临时冷却、自动禁用和请求级切换规则。人工禁用和自动禁用目标都显示“禁用”标签；人工禁用提示显示“手动禁用”，自动禁用提示展示最近一次失败的状态码和错误内容。重新启用并保存映射会清除该目标的运行故障状态。目标模型候选包含当前已启用 Provider 的运行时模型、Codex OAuth 文本和图片本地模型目录；已禁用 Provider 的模型不进入候选。导入模型映射时保留当前目录中不存在的目标模型 ID，并在页面中标记为不可用。
 
 页面与 API：
 
@@ -734,7 +711,7 @@ SQLite 表：
 - `model_mapping_target_runtime` 保存自动禁用、冷却截止时间、最近状态码和错误摘要
 - `model_mapping_runtime` 保存当前目标；`sticky_failover` 使用该值保持目标，`highest_priority` 使用该值展示最近选择
 
-已启用的映射 ID 可以与当前 Codex OAuth 文本、Codex OAuth 图片或 Claude OAuth 文本模型 ID 重复；创建和更新都允许使用同名 ID，数据平面按自定义映射路由。已禁用映射保留定义、目标顺序和模型权限记录，不参与路由或可用模型目录。`/v1/models` 将生效的同名条目标记为模型映射，并保留映射能力信息。底层目标从目录消失时标记为不可用，编辑器支持重新选择模型 ID 或删除目标；原 ID 保留期间维持原优先级和启停状态。弹窗中的目标行直接删除，编辑内容在保存后生效；整条映射的删除操作保留行内确认。
+已启用的映射 ID 可以与当前 Codex OAuth 文本、Codex OAuth 图片模型 ID 重复；创建和更新都允许使用同名 ID，数据平面按自定义映射路由。已禁用映射保留定义、目标顺序和模型权限记录，不参与路由或可用模型目录。`/v1/models` 将生效的同名条目标记为模型映射，并保留映射能力信息。底层目标从目录消失时标记为不可用，编辑器支持重新选择模型 ID 或删除目标；原 ID 保留期间维持原优先级和启停状态。弹窗中的目标行直接删除，编辑内容在保存后生效；整条映射的删除操作保留行内确认。
 
 目标行的性能测试复用 `POST /api/providers/test-models`，展示可用性、首字延迟、TPS 和错误详情。测试使用所选 Provider 的配置、真实上游模型 ID 和 Auth Entry；Auth Group 默认选择首个启用条目，支持在行内调整测试凭据。该测试能力面向 Provider 目标；OAuth 目标使用对应调用接口验证。测试结果仅保留在当前编辑弹窗中，与映射的启停、冷却和自动禁用状态独立。更换模型 ID、删除目标行或关闭弹窗时清理测试状态，已失效请求的结果不回填到新目标。
 
@@ -783,11 +760,12 @@ Provider 公共配置字段只有：
 - `safe_desensitization_enabled`
   - 默认值为 `false`
   - 启用后，普通 Provider 数据面请求体在 translator 前执行规则型敏感信息替换
-  - 请求级占位符映射保存在当前请求内，普通响应、聚合响应、流式响应和上游错误响应在下游编码前恢复占位符
+  - Provider 与 Codex OAuth 在进程内按调用身份、上游、模型和协议派生密钥。脱敏服务用带密钥的 BLAKE2s 根据类型、分配序号和原文生成 12 位十六进制后缀，保持相同历史的出站前缀稳定。遇到手机号规则命中或与请求中的现有占位符冲突时，按固定顺序派生其他后缀
+  - 原文映射限于单次请求，Provider 每次重试独立复核 Hook 和翻译结果。普通、聚合及流式响应仅在展示文本中还原原文。工具参数、错误、签名和密文保持隔离
   - 规则覆盖结构化字段和文本中的密码与中英文口令赋值（含环境变量风格）、AK/SK、Token、常见云厂商与 SaaS 密钥前缀、Authorization、Cookie、私钥与 SSH 公钥、连接串内嵌凭据、Webhook URL、CLI 密码参数、邮箱、手机号、身份证号、银行卡号和 IP 地址
 - 系统设置 `oauth.safe_desensitization_enabled`
   - 默认值为 `false`，在 `/settings` OAuth 区域或配置文件中切换
-  - 开启后，Codex / Claude OAuth 数据面（含图片生成请求）在上游请求前执行同样的规则型脱敏与响应恢复；Claude 链路在重签 `cch` 前完成脱敏，保证签名覆盖实送请求体
+  - 开启后，Codex OAuth 数据面（含图片生成请求）在上游请求前执行同样的规则型脱敏与响应恢复
 - 模型映射 `safe_desensitization_enabled`
   - 默认值为 `false`，在模型映射编辑页切换，随映射定义持久化在 SQLite
   - 开启后，经该映射路由的请求强制脱敏，无论目标 Provider 或 OAuth 是否开启
@@ -833,7 +811,7 @@ Hook 运行时上下文还会暴露最小重试状态：
 
 首个非空、已经完成目标协议编码的下游字节定义流提交边界。上游 HTTP 状态和原始上游 chunk 不定义该边界。
 
-普通 Provider 提交前的 `RequestException` 和 `OSError` 会返回 `max_retries` 控制的 Provider 尝试循环。Codex / Claude OAuth 的同类异常会返回认证文件候选循环。提交后的 transport 异常通过当前下游协议结束流：
+普通 Provider 提交前的 `RequestException` 和 `OSError` 会返回 `max_retries` 控制的 Provider 尝试循环。Codex OAuth 的同类异常会返回认证文件候选循环。提交后的 transport 异常通过当前下游协议结束流：
 
 | downstream protocol | 流内错误输出 |
 | --- | --- |
@@ -843,11 +821,11 @@ Hook 运行时上下文还会暴露最小重试状态：
 
 目标协议终止事件已经发出时，后续 HTTP framing 异常保持逻辑完成状态。客户端取消会关闭上游响应并释放 Auth Group inflight；下游已经提交时写入带有 `usage_status` 的请求日志，但不把取消请求标记为成功流完成。
 
-Codex / Claude OAuth 流分别以 `response.completed` / `response.done` 和 `message_stop` 作为成功终止事件。缺少这些事件的 EOF 按未完成流处理：提交前进入下一认证文件候选，提交后发送下游协议错误事件并记录当前认证文件失败。普通 Provider 保持现有协议兼容收尾行为。
+Codex OAuth 流以 `response.completed` / `response.done` 作为成功终止事件。缺少这些事件的 EOF 按未完成流处理：提交前进入下一认证文件候选，提交后发送下游协议错误事件并记录当前认证文件失败。普通 Provider 保持现有协议兼容收尾行为。
 
 ### 3.6 Runtime Trace Logging
 
-当 `logging.llm_request_debug_enabled = true` 时：
+当 `logging.llm_request_debug_enabled = true` 时，只有未受安全脱敏保护的路由参与正文追踪。
 
 - 应用会写入 `logs/llm_request_trace.log`
 - 与 `app.log`、`access.log` 分离
@@ -873,7 +851,7 @@ Codex / Claude OAuth 流分别以 `response.completed` / `response.done` 和 `me
 flowchart LR
     Request[并发客户端请求] --> Prepare[通用原生线程池解析路径并复制有界输入]
     Prepare --> Snapshot[请求级有界输入与目录快照]
-    Upstream[Provider / Codex / Claude 实际上游调用] --> Models[实际请求与响应模型]
+    Upstream[Provider / Codex 实际上游调用] --> Models[实际请求与响应模型]
     Models --> Snapshot
     Downstream[最终下游字节] --> Capture[请求级有界输出采集]
     Snapshot --> Queue[有界原生队列，最多 256 条且合计 64 MiB]
@@ -887,6 +865,7 @@ flowchart LR
     Drop --> Warning[释放采集锁后输出应用日志]
 ```
 
+- 受保护路由跳过正文 Trace 与训练采集。映射在采集前检查映射开关与所有可能目标。模型、计数与耗时统计独立保留
 - 输入在 Hook 与协议转换前复制，输出在最终下游编码后采集；采集口径不是上游完整原始报文
 - `request_model` 使用最终发送请求体的 `model`；`response_model` 只使用上游实际返回值；`upstream_protocol` 使用同一次最终上游调用的协议族，与下游接口协议独立
 - Chat 多候选、Responses 原生 output items、Claude 原生 content blocks 保持各自结构；媒体正文与隐藏上下文引用明确标记未完整采集
@@ -982,7 +961,7 @@ provider editor form snapshot
 
 ### 3.9 Control-Plane OAuth Management
 
-OAuth 管理页始终提供顶层 `OAuth` 导航项，页面直接展示 Codex 登录、模型目录和认证文件管理。页面初始化只请求 Codex 管理接口，认证文件自动同步按页面可见性和操作状态调度。Claude OAuth 管理能力由 `/api/oauth/claude/*` 接口提供。`oauth.enabled` 默认关闭，因此新配置默认不会展示 OAuth 页签。
+OAuth 管理页始终提供顶层 `OAuth` 导航项，页面直接展示 Codex 登录、模型目录和认证文件管理。页面初始化只请求 Codex 管理接口，认证文件自动同步按页面可见性和操作状态调度。`oauth.enabled` 默认关闭，管理接口与转发开关相互独立。
 
 页面与 API：
 
@@ -1010,17 +989,6 @@ OAuth 管理页始终提供顶层 `OAuth` 导航项，页面直接展示 Codex �
   - `GET /api/oauth/codex/auth-files/<name>/reset-cards`
   - `POST /api/oauth/codex/auth-files/<name>/reset-cards/consume`
   - `POST /api/oauth/codex/auth-files/<name>/reset-quota`
-  - `POST /api/oauth/claude/session`
-  - `POST /api/oauth/claude/callback`
-  - `GET /api/oauth/claude/models`
-  - `POST /api/oauth/claude/models`
-  - `DELETE /api/oauth/claude/models/<model_id>`
-  - `GET /api/oauth/claude/auth-files`
-  - `POST /api/oauth/claude/auth-files/export`
-  - `POST /api/oauth/claude/auth-files/import`
-  - `POST /api/oauth/claude/auth-files/<name>/disable`
-  - `POST /api/oauth/claude/auth-files/<name>/enable`
-  - `DELETE /api/oauth/claude/auth-files/<name>`
 
 Codex OAuth 登录链路如下：
 
@@ -1052,36 +1020,17 @@ Codex OAuth management page
   -> optional reset local quota snapshot and cooldown state
 ```
 
-
-Claude OAuth 管理接口的登录链路如下：
-
-```text
-Claude OAuth management API
-  -> create session
-  -> generate PKCE verifier / challenge and state
-  -> return claude.ai authorization URL
-  -> user opens URL and signs in
-  -> user pastes full callback URL or code#state
-  -> token exchange
-  -> write data/oauth/claude/*.json
-  -> list / manage local Claude model IDs
-  -> list auth file token status
-```
-
 运行时与存储约束：
 
 - OAuth state、PKCE verifier 只保存在进程内内存中
 - 临时 OAuth 会话 TTL 为 10 分钟
 - 认证文件保存在 `data/oauth/codex/`
-- Claude 认证文件保存在 `data/oauth/claude/`
-- 删除认证文件不会直接 `unlink`；Codex / Claude 都会移动到各自认证目录下的 `deleted/` 子目录
+- 删除认证文件不会直接 `unlink`；Codex 会移动到认证目录下的 `deleted/` 子目录
 - 删除归档文件名前缀为删除时的本地年月日时分秒，例如 `20260605123045_<原文件名>`；如果目标文件已存在，会在扩展名前追加 `-1`、`-2`、`-3`
 - Codex 认证文件名沿用 CLIProxyAPI 规则：普通账号为 `codex-{email}-{plan}.json`，team 账号为 `codex-{account_id_sha256前8位}-{email}-team.json`
-- Claude 认证文件名沿用 CLIProxyAPI 规则：`claude-{email}.json`
 - Codex 文本模型目录缓存在 `data/oauth/codex/models.json`，文件内容只保存模型 ID 字符串数组
 - Codex 图片模型目录缓存在 `data/oauth/codex/image_models.json`，文件内容只保存模型 ID 字符串数组
 - Codex 图片模型设置缓存在 `data/oauth/codex/image_settings.json`，当前保存默认图片模型 ID
-- Claude 模型目录缓存在 `data/oauth/claude/models.json`，文件内容只保存模型 ID 字符串数组
 - 认证文件的人工禁用状态、最近配额、配额错误、数据面使用状态、最近成功认证文件以及当前和上一七天窗口基线保存在 `data/oauth/codex/.state/auth_files.json`
 - `request_logs` 为 Codex 请求保存最终 `auth_file_name`、稳定 `auth_account_id` 和请求发生时的 `estimated_cost_usd`；历史价格变化不重算已保存费用
 - 当前窗口从认证文件首次接管时的上游 `used_percent` 建立基线；本地消耗占比为“当前已用百分比减首次基线”，等价于“首次剩余额度减当前剩余额度”
@@ -1089,7 +1038,6 @@ Claude OAuth management API
 - 配额刷新确认已使用窗口的 `reset_at` 后移或 `used_percent` 显著下降时切换窗口；基线和最近用量均为零、且原重置时间尚未到达时，重置时间后移只更新当前窗口并保留记账起点与上一窗口
 - 新窗口优先使用 `reset_at - limit_window_seconds` 作为边界；推算边界不晚于上次观测时间时使用本次观测时间，上一窗口只保留一份
 - OAuth 卡片始终显示当前窗口的请求数、Token、累计 API 等价费用和按窗口时长标注的满额度预计价值（如“5 小时预估”“7 天预估”）；上一窗口存在请求或 Token 时显示同一组数据，只有 Token 使用 `K/M/B` 缩写
-- Claude 认证文件的人工禁用状态、最近一次数据面使用状态和最近成功认证文件保存在 `data/oauth/claude/.state/auth_files.json`
 - 认证文件列表会把候选筛选结果和触发原因作为状态显示；最近一次数据面错误摘要单独作为信息显示
 - OAuth 页面为启用的认证文件显示禁用按钮，为禁用的认证文件显示启用按钮；禁用文件块使用灰态显示，并可通过顶部“禁用”筛选快速定位
 - OAuth 页面认证文件列表依次按已保存快照确认有额度、非禁用、`pro`、`prolite`、`plus`、`free`、其他套餐和认证文件名升序排列；每页最多展示 50 个，支持多文件导入、全选后批量启用、批量禁用、批量刷新额度和重置卡、卡片内选择并使用重置卡、ZIP 导出和批量归档删除
@@ -1107,7 +1055,6 @@ Claude OAuth management API
 - Codex 图片模型 ID 由用户在 OAuth 页面维护，初始目录包含项目内置常用 Codex 图片模型 ID
 - Codex 图片默认模型由用户在 OAuth 页面对应图片模型项中设置；先使用目录中有效的用户默认值，再使用内置默认图片模型 `gpt-image-2`，目录中不存在时使用图片模型目录第一项
 - Codex 文本模型和图片模型都支持添加内置模型；添加操作只追加缺失的项目内置模型 ID，不删除用户自行添加的模型 ID
-- Claude 模型 ID 通过 `/api/oauth/claude/models` 接口维护，默认列表为空
 - OAuth 页面提供 `router-for-me/models` 仓库的 `models.json` 与 `https://models.router-for.me/models.json` 作为外部参考链接，不自动拉取
 - Codex 查询配额时直接使用认证文件当前的 access token，不执行 token 刷新或认证失败后的刷新重试
 - Codex 配额查询的代理优先级为认证文件 `proxy_url`、全局 OAuth 代理设置、直连
@@ -1115,13 +1062,12 @@ Claude OAuth management API
 - Codex 数据面请求遇到 401 或认证类错误时，如果认证文件存在 refresh token，会先刷新认证文件并使用当前认证文件重试一次
 - Codex access token 过期和认证失败后的刷新共用单账号进程内锁；锁内重读认证文件，其他请求已更新有效 token 时直接复用；认证失败刷新携带本次被拒绝的 access token，当前 token 与它相同时执行交换
 - Codex 各账号分别维护 token 刷新锁，不同账号的 token 交换可以并行执行；token 刷新锁与额度查询锁分别维护
-- Claude OAuth 数据面请求前如果认证文件 access token 已过期，且存在 refresh token，会先刷新认证文件
-- Codex / Claude 候选列表仍会按请求重建；人工禁用的认证文件不会进入候选列表；其余文件默认按认证文件修改时间倒序排列，最近一次真实请求成功的认证文件如果未被过滤，会被提升为第一候选
+- Codex 候选列表仍会按请求重建；人工禁用的认证文件不会进入候选列表；其余文件默认按认证文件修改时间倒序排列，最近一次真实请求成功的认证文件如果未被过滤，会被提升为第一候选
 - Codex 候选认证文件进入新的粘滞使用段时会在真实模型请求前查询一次 `wham/usage`；同一粘滞使用段不按请求重复查询，服务重启后的第一次使用会重新查询
 - 禁用状态作用于后续候选列表构建；已经选中或已经发往上游的请求继续完成
 - 同一个认证文件的配额刷新使用单账号锁；手动及后台重复刷新非阻塞返回跳过结果，请求首次准备可以协作等待。账号准备使用单账号准备锁，等待配额锁和网络期间保持共享状态锁释放；其他账号可以独立准备
 - Codex 额度耗尽和人工重置维护进程内版本号，配额查询记录开始版本，旧查询结果不能覆盖查询期间产生的新冷却；数据面成功保留仍有效的冷却。恢复回调在配额锁释放后执行
-- Codex 令牌刷新总截止时间为 45 秒。授权码交换、配额、重置卡和 Claude OAuth 令牌请求的总截止时间为 30 秒，包含代理风险确认与重试
+- Codex 令牌刷新总截止时间为 45 秒。授权码交换、配额、重置卡请求的总截止时间为 30 秒，包含代理风险确认与重试
 - Codex 认证文件的 `reset-quota` 会清除本地配额快照、配额错误和持久化额度禁用；该操作不重置 OpenAI / ChatGPT 上游真实额度，也不清除认证失败状态
 - 如果认证文件 access token 已过期且缺少 refresh token，请求候选筛选不会直接跳过；系统会先用当前 access token 尝试请求一次，再按上游返回的认证、配额或其他错误决定后续状态
 - Codex 配额后台刷新任务随应用启动，第一轮在启动后 1 小时触发；每轮刷新所有未标记为认证失败、类型合法且包含 access token 的 Codex 认证文件，每个文件之间间隔 10 秒
@@ -1137,21 +1083,16 @@ Claude OAuth management API
   - `src/services/codex_oauth_service.py`：`CODEX_QUOTA_AUTO_REFRESH_INTERVAL_SECONDS=3600`、`CODEX_QUOTA_AUTO_REFRESH_FILE_DELAY_SECONDS=10`、`CODEX_USAGE_ACTIVE_REFRESH_INTERVAL_SECONDS=600`、`CODEX_USAGE_ACTIVE_REFRESH_DELAY_SECONDS=60`
   - `frontend/src/features/oauth/quota.ts`：`OAUTH_SYNC_INTERVAL_MS=60000`、`MAX_TIMER_DELAY_MS=2**31-1`；远期重置卡过期时间按该单段上限分段等待
   - `frontend/src/api/oauth.ts`：`OAUTH_READ_TIMEOUT_MS=60000`，覆盖认证文件列表、额度和重置卡读取；单账号刷新的两个串行读取分别适用该超时
-- OAuth 批量手动刷新在启动时固定认证文件列表，并按所选顺序串行处理；后续筛选变化只影响展示与选择，不改变本轮范围。页面隐藏、当前为 Claude 页签或存在互斥操作时跳过自动同步
+- OAuth 批量手动刷新在启动时固定认证文件列表，并按所选顺序串行处理；后续筛选变化只影响展示与选择，不改变本轮范围。页面隐藏或存在互斥操作时跳过自动同步
 - Codex 后台任务的下一次唤醒取周期刷新与已知窗口 `reset_at` 中较早的时间；后台查询跳过无效 JSON、类型错误、缺少 access token 和已标记认证失败的文件
 - Codex 数据面请求在下游流提交前遇到上游错误或请求失败时，会记录当前认证文件信息并尝试下一个候选认证文件，直到成功或候选耗尽
 - Codex 数据面请求在下游流提交后遇到 transport 失败时，会记录当前认证文件失败并发送下游协议错误事件，当前流不切换认证文件
 - Codex 数据面请求被客户端取消时会关闭上游响应，不更新当前认证文件成功或失败状态
-- Claude OAuth 数据面请求会在转发 Anthropic Messages 前按 CPA 请求方式重签已有 Claude Code billing header 的 `cch`
 - 普通 Provider 如果 `source_format=claude_chat`，也会在上游 body 已有 Claude Code billing header 时重签 `cch`；不会主动生成 billing header
-- Claude 数据面请求在下游流提交前遇到上游错误或请求失败时，会记录当前认证文件信息并尝试下一个候选认证文件，直到成功或候选耗尽
-- Claude 数据面请求在下游流提交后遇到 transport 失败时，会记录当前认证文件失败并发送下游协议错误事件，当前流不切换认证文件
-- Claude 数据面请求被客户端取消时会关闭上游响应，不更新当前认证文件成功或失败状态
 - 出站 HTTP 请求遇到代理风险确认页时，会自动确认一次并重试原请求；自动确认失败或重试后仍被拦截时，返回 `proxy_warning_required` 和确认页 URL
 - Codex 数据面请求在刷新重试后仍遇到 401 或认证类错误时，会将当前认证文件标记为认证失败，后续请求优先跳过
-- Claude 上游返回 401 或认证类错误时，会将当前认证文件标记为认证失败，后续请求优先跳过
 - OAuth 登录、文件、配额、模型目录与默认图片模型管理属于控制平面
-- Codex / Claude 模型代理属于 `/v1/*` 数据平面，但不进入 Provider 路由或 Auth Group 选择流程
+- Codex 模型代理属于 `/v1/*` 数据平面，但不进入 Provider 路由或 Auth Group 选择流程
 - Codex 图片生成和图片编辑接口属于 `/v1/*` 数据平面，使用 Codex OAuth 认证文件和图片模型目录，不进入 Provider 路由或 Auth Group 选择流程
 
 ### 3.10 Control-Plane API Key Management
@@ -1269,7 +1210,7 @@ API Key 管理页始终提供顶层 `API Key` 导航项。`api_keys.enabled` 默
 
 `ObservedResponse` 为每次上游尝试独立维护 `ImageCalls`，在协议转换前从 Responses 工具声明、图片调用事件和最终输出收集型号与结果。每次最多保留 128 个调用，调用 ID 与输出索引只在内存中用于去重。仓储在 `upstream_attempts` 中按字段白名单保存图片摘要。`LogService` 将各次尝试的摘要汇总为请求级 `image_calls` 供请求明细显示。
 
-`RequestObservation` 使用请求范围的 `ContextVar` 注册上游调用记录器。`upstream_observation.ObservedResponse` 在 Provider、Codex OAuth 和 Claude OAuth 的实际调用处捕获记录器，在转换与 Hook 之前读取原始响应结果；流式读取在请求派发范围结束后仍使用捕获的记录器。各次重试、认证重试及模型映射切换独立计数。明确的 HTTP 错误和响应错误事件计失败，连接失败、超时、连接中断计异常，本地处理失败不计上游失败。成功后发生本地转换错误时保留原始成功结果。SSE、NDJSON 和纯文本流按对应协议识别完成；提前关闭单列中止。
+`RequestObservation` 使用请求范围的 `ContextVar` 注册上游调用记录器。`upstream_observation.ObservedResponse` 在 Provider、Codex OAuth 的实际调用处捕获记录器，在转换与 Hook 之前读取原始响应结果；流式读取在请求派发范围结束后仍使用捕获的记录器。各次重试、认证重试及模型映射切换独立计数。明确的 HTTP 错误和响应错误事件计失败，连接失败、超时、连接中断计异常，本地处理失败不计上游失败。成功后发生本地转换错误时保留原始成功结果。SSE、NDJSON 和纯文本流按对应协议识别完成；提前关闭单列中止。
 
 ```mermaid
 flowchart LR
@@ -1307,10 +1248,10 @@ HTTP 请求协程和 Hub 在服务线程中运行。上游 HTTP、客户端连�
 - Auth Group 的选择、派发记账、完成状态和管理操作使用实例级协作锁。未选用凭据池的 Provider 跳过派发与结算锁。模型映射的复合选择与更新使用独立的实例锁。
 - 用户 IP 缓存按最近使用顺序保留最多 4096 个地址，包含未登记地址的查询结果。相同 IP 的首次查询、填充和失效共用协作锁，其他地址可独立查询。用户与 API Key 在数据面只解析已存权限，管理端按目录过滤并计算展示数量。
 - YAML 加载、原子写入和 `fsync` 在原生线程执行；Provider、Auth Group 和系统设置共用配置实例的写锁，覆盖读取快照、修改、保存和运行时重载，配置快照在调用线程更新。
-- `oauth_file_io` 将 Codex / Claude 状态文件、模型目录的完整读改写提交到原生线程；服务实例的文件锁在调用协程侧串行准入，等待者不占用原生工作线程。JSON 写入采用同目录临时文件与原子替换，保留已有文件权限；认证文件读取、目录扫描、元数据与归档访问同样通过原生线程执行。
-- Codex 凭据准备、令牌刷新和配额查询各按账号互斥，Claude 令牌刷新按认证文件互斥。内置服务使用 gevent 协作锁，未替换 `threading` 的宿主在竞争时执行非阻塞获取和协作等待。正常关闭时先停止 HTTP 处理，再取消 Codex 定期刷新与延迟刷新任务。
+- `oauth_file_io` 将 Codex 状态文件、模型目录的完整读改写提交到原生线程；服务实例的文件锁在调用协程侧串行准入，等待者不占用原生工作线程。JSON 写入采用同目录临时文件与原子替换，保留已有文件权限；认证文件读取、目录扫描、元数据与归档访问同样通过原生线程执行。
+- Codex 凭据准备、令牌刷新和配额查询各按账号互斥。内置服务使用 gevent 协作锁，未替换 `threading` 的宿主在竞争时执行非阻塞获取和协作等待。正常关闭时先停止 HTTP 处理，再取消 Codex 定期刷新与延迟刷新任务。
 - Hook 路径与签名检查、源码读取通过原生线程执行；Hook 缓存加载与清理使用实例协作锁。模块执行和 Hook 回调在请求协程中执行。
-- 内置服务在请求协程中通过共享信号量控制出站脱敏，Provider、Codex OAuth 和 Claude OAuth 共用一个扫描名额。请求体扫描通过 `run_blocking()` 在通用原生线程池执行，等待名额的请求不占用线程。扫描后释放名额，请求级占位符映射随响应迭代使用，按占位符匹配后查表恢复。
+- 内置服务在请求协程中通过共享信号量控制出站脱敏，Provider 与 Codex OAuth 共用一个扫描名额。请求体扫描通过 `run_blocking()` 在通用原生线程池执行，等待名额的请求不占用线程。扫描后释放名额，请求级占位符映射随响应迭代使用，按占位符匹配后查表恢复。
 - 代理时限、下游断开与事件大小超限独立于模型故障。提交后的中断通过完成回调保留已知用量和 Codex 账号，映射仅记录实际目标，不触发重试、目标冷却或故障恢复。提交后的本地限制错误由 `RequestObservation` 统一编码为当前下游协议的错误事件。
 - WSGI 关闭默认同步访问日志，错误转交应用日志。监听器每秒汇总过载拒绝数量并检查 Hub 调度延迟，延迟达到一秒时在调度恢复后记录活动模型请求、连接和线程池负载。
 - SSE 和 NDJSON 解码按字节增量识别分隔符，密集分片和事件定期让出调度。单事件默认最多 16 MiB，协议终止标记结束上游读取。上游统计与协议转换共用一次事件解码。独立观察原始字节流和下游统计时使用 1 MiB 的单事件观察缓冲，超限时跳至下一条完整事件。
@@ -1336,12 +1277,18 @@ flowchart LR
     Hub -->|submit repository, config, OAuth or Hook file task| Workers[Native I/O thread pool]
     Flask -->|outbound redaction| Scan[One shared redaction slot]
     Scan -->|one request body| Workers
+    Workers --> Detector[Field checks and text spans]
+    Detector <-->|scoped fingerprints and offsets| Cache[Bounded in-memory LRU]
+    Detector --> Redaction[Stable placeholder generation]
+    ProcessKey[In-memory process key] --> Redaction
+    Redaction --> Restore[Per-request restore map]
+    Restore -->|display text only| Flask
     Workers --> DB[(SQLite WAL)]
     Workers --> YAML[Config YAML / fsync]
     Workers --> OAuthFiles[OAuth JSON snapshots / atomic replacement / archives]
     Workers --> HookFiles[Hook signatures / source reads]
     Workers --> AdminFiles[UI assets / Agent config parsing / XLSX generation]
-    Workers --> RequestWork[Bounded input snapshots / Claude body processing]
+    Workers --> RequestWork[Bounded input snapshots]
     Frames --> Text[Incremental text and indexed stream parts]
     Workers -->|result / exception| Hub
     Hub -->|nonblocking enqueue| Queue[Bounded runtime log queue]
@@ -1548,7 +1495,7 @@ flowchart LR
 - [src/services/api_key_service.py](../src/services/api_key_service.py)
   - API Key 生成、hash 鉴权、模型权限、token 上限和 key 级用量管理
 - [src/services/model_catalog_service.py](../src/services/model_catalog_service.py)
-  - 汇总 Provider 配置模型、Codex / Claude OAuth 可用模型、Codex 图片模型与模型映射 ID，供用户和 API Key 模型权限共用
+  - 汇总 Provider 配置模型、Codex OAuth 可用模型、Codex 图片模型与模型映射 ID，供用户和 API Key 模型权限共用
 - [src/services/model_mapping_service.py](../src/services/model_mapping_service.py)
   - 模型映射校验、映射级启停与排序、目标选择策略、故障冷却、自动禁用、故障兜底和当前目标编排
 - [src/repositories/model_mapping_repository.py](../src/repositories/model_mapping_repository.py)
@@ -1563,14 +1510,10 @@ flowchart LR
   - API Key 持久化、列表排序和累计用量字段
 - [src/services/codex_oauth_service.py](../src/services/codex_oauth_service.py)
   - Codex OAuth PKCE、token 文件、本地文本模型目录、图片模型目录、默认图片模型与配额查询
-- [src/services/claude_oauth_service.py](../src/services/claude_oauth_service.py)
-  - Claude OAuth PKCE、token 文件、本地模型 ID 目录与认证文件管理
 - [src/services/oauth_auth_file_archive.py](../src/services/oauth_auth_file_archive.py)
   - OAuth 认证文件 ZIP 导出、JSON/ZIP 导入展开与删除归档移动
 - [src/services/codex_proxy_service.py](../src/services/codex_proxy_service.py)
   - Codex OAuth 数据面代理、账号配额切换、原生 Lite 转发及独立 Images 转发
-- [src/services/claude_proxy_service.py](../src/services/claude_proxy_service.py)
-  - Claude OAuth 数据面代理与账号切换
 - [src/presentation/oauth_controller.py](../src/presentation/oauth_controller.py)
   - OAuth 管理 API
 - [src/presentation/api_key_controller.py](../src/presentation/api_key_controller.py)
@@ -1583,8 +1526,14 @@ flowchart LR
   - 流式解码
 - [src/proxy_core/encoder.py](../src/proxy_core/encoder.py)
   - 下游编码
+- [src/services/privacy_detection.py](../src/services/privacy_detection.py)
+  - 原文区间识别与重叠合并。仅存类型和起止坐标
+- [src/services/privacy_span_cache.py](../src/services/privacy_span_cache.py)
+  - 作用域内复用不可变区间，使用带密钥的内容摘要。每个服务实例最多 32 个作用域，每个作用域最多 512 条记录、4,096 个区间，结果有效期 300 秒
+- [src/services/privacy_response.py](../src/services/privacy_response.py)
+  - 按协议选择可还原的展示字段与流式通道
 - [src/services/outbound_privacy.py](../src/services/outbound_privacy.py)
-  - 安全脱敏的规则型出站替换与请求级响应恢复，供 Provider、Codex OAuth、Claude OAuth 与模型映射链路复用
+  - 请求级占位符、结构化字段检查、重试副本和发送前复核，供普通 Provider 与 Codex OAuth 使用
 - [src/translators/registry.py](../src/translators/registry.py)
   - Chat、Responses 与 Claude 的 3×3 translator registry
 - `src/translators/tool_result_utils.py`
@@ -1623,7 +1572,7 @@ flowchart LR
 - 一个 Agent 会话、预览与 Claude 环境变量清理 greenlet，一组按浏览器隔离的 SSH/SFTP 连接和临时凭据
 - 一个 Agent 配置登记文件，包含可恢复的按机器身份与文件路径合并的 Claude 待清理记录，以及本机或远程用户目录内的 Agent 配置和最多五份备份
 - 一组本地 OAuth 认证文件
-- Codex 与 Claude 各自的单账号令牌刷新锁，以及 Codex 独立的凭据准备锁和额度查询锁
+- Codex 单账号令牌刷新锁，以及 Codex 独立的凭据准备锁和额度查询锁
 - 一组本地 OAuth 模型目录缓存
 - 一个按调用方、账号、模型和历史前缀隔离的有界 Codex 推理重放缓存
 - 一组本地 Codex 图片模型默认设置
@@ -1641,7 +1590,6 @@ Client / Agent / IDE
         +--> Claude Messages upstream
         +--> Codex upstream
         +--> auth.openai.com / chatgpt.com OAuth control-plane endpoints
-        +--> claude.ai / api.anthropic.com OAuth control-plane endpoints
         +--> local Agent configuration files
         +--> optional HTTP / HTTPS / SOCKS proxy --> remote SSH / SFTP --> Agent configuration files
 ```
@@ -2028,7 +1976,7 @@ API Key 管理列表默认读取持久化自定义顺序。旧库首次增加 so
 
 ### 功能设置与数据面准入
 
-`FeatureSettings` 与 `useFeatureSettings` 共用当前页面的设置快照和串行提交队列。API Key 总开关控制既有下游鉴权流程；OAuth 总开关由 Codex / Claude 代理服务在模型枚举、路由匹配和转发入口逐次读取。关闭时不发布 OAuth 文本或图片模型，转发入口返回 `oauth_disabled`，不触发上游请求；已有请求继续完成。账号管理、凭据刷新和网络配置保持独立。模型映射始终启用，仍尊重映射及目标自身的启停状态。
+`FeatureSettings` 与 `useFeatureSettings` 共用当前页面的设置快照和串行提交队列。API Key 总开关控制既有下游鉴权流程；OAuth 总开关由 Codex 代理服务在模型枚举、路由匹配和转发入口逐次读取。关闭时不发布 OAuth 文本或图片模型，转发入口返回 `oauth_disabled`，不触发上游请求；已有请求继续完成。账号管理、凭据刷新和网络配置保持独立。模型映射始终启用，仍尊重映射及目标自身的启停状态。
 
 ```mermaid
 flowchart LR

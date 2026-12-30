@@ -39,6 +39,8 @@ class ModelListProvider(Protocol):
 
     def list_model_names(self) -> Iterable[str]: ...
 
+    def get_provider_view(self, name: str) -> Any: ...
+
 
 @dataclass(frozen=True)
 class SelectedModelMappingTarget:
@@ -66,7 +68,6 @@ class ModelMappingService:
         *,
         provider_manager: ModelListProvider,
         codex_oauth_service: Any | None = None,
-        claude_oauth_service: Any | None = None,
     ) -> None:
         self._config_manager = ctx.config_manager
         self._logger = ctx.logger
@@ -74,7 +75,6 @@ class ModelMappingService:
         self._state_lock = RLock()
         self._provider_manager = provider_manager
         self._codex_oauth_service = codex_oauth_service
-        self._claude_oauth_service = claude_oauth_service
 
     def is_enabled(self) -> bool:
         """返回模型映射总开关状态。"""
@@ -119,13 +119,27 @@ class ModelMappingService:
         mapping = self._repository.get_mapping(str(mapping_id or "").strip())
         return bool(mapping and mapping.get("safe_desensitization_enabled"))
 
+    def _target_protected(self, target_id: str) -> bool:
+        if "/" in target_id:
+            get_view = getattr(self._provider_manager, "get_provider_view", None)
+            view = get_view(target_id.split("/", 1)[0]) if get_view else None
+            return bool(getattr(view, "safe_desensitization_enabled", False))
+        check = getattr(self._config_manager, "is_oauth_safe_desensitization_enabled", None)
+        return bool(check and check())
+
+    def protects_payload(self, mapping_id: str) -> bool:
+        """采集前保守检查所有可能回退的目标，避免在选择目标前保存原文。"""
+        mapping = self._repository.get_mapping(mapping_id)
+        if not mapping or mapping.get("safe_desensitization_enabled"):
+            return True
+        return any(self._target_protected(target["model_id"]) for target in mapping["targets"])
+
     def list_available_target_model_ids(self) -> tuple[str, ...]:
         """返回可在编辑器中选择的 Provider、OAuth 文本模型与图片模型。"""
         provider_models = tuple(self._provider_manager.list_model_names())
         codex_models = self._read_oauth_catalog_ids(self._codex_oauth_service, "list_models")
         codex_image_models = self._read_oauth_catalog_ids(self._codex_oauth_service, "list_image_models")
-        claude_models = self._read_oauth_catalog_ids(self._claude_oauth_service, "list_models")
-        return tuple(sorted(dict.fromkeys([*provider_models, *codex_models, *codex_image_models, *claude_models])))
+        return tuple(sorted(dict.fromkeys([*provider_models, *codex_models, *codex_image_models])))
 
     def list_mappings(self) -> list[dict[str, Any]]:
         """返回包含运行状态的模型映射列表。"""
@@ -353,11 +367,13 @@ class ModelMappingService:
             selected = min(candidates, key=lambda item: (-int(item["priority"]), int(item["sort_order"])))
         if selected["model_id"] != current_target_id:
             self._repository.set_current_target(normalized_id, selected["model_id"])
+        # 目标启用的保护也延续到随后的故障转移。
+        protect = mapping["safe_desensitization_enabled"] or self._target_protected(selected["model_id"])
         return SelectedModelMappingTarget(
             normalized_id,
             selected["model_id"],
             is_fallback=using_failure_fallback,
-            safe_desensitization_enabled=mapping["safe_desensitization_enabled"],
+            safe_desensitization_enabled=protect,
         )
 
     @synchronized("_state_lock")
@@ -584,7 +600,6 @@ class ModelMappingService:
         if not all(target["model_id"] in available for target in targets):
             available.update(self._safe_list_runtime_ids(self._codex_oauth_service, "list_model_names"))
             available.update(self._safe_list_runtime_ids(self._codex_oauth_service, "list_image_model_names"))
-            available.update(self._safe_list_runtime_ids(self._claude_oauth_service, "list_model_names"))
         return available
 
     def _list_oauth_catalog_conflicts(self) -> dict[str, str]:
@@ -593,8 +608,6 @@ class ModelMappingService:
             conflicts.setdefault(model_id, "Codex OAuth")
         for model_id in self._read_oauth_catalog_ids(self._codex_oauth_service, "list_image_models"):
             conflicts.setdefault(model_id, "Codex OAuth 图片")
-        for model_id in self._read_oauth_catalog_ids(self._claude_oauth_service, "list_models"):
-            conflicts.setdefault(model_id, "Claude OAuth")
         return conflicts
 
     @staticmethod

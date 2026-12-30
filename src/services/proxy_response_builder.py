@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -38,6 +37,7 @@ from ..translators.stream_aggregator import (
     infer_stream_aggregation_status_code,
 )
 from .outbound_privacy import OutboundPrivacyContext
+from .privacy_response import StreamPrivacyRestorer, restore_display
 from .proxy_trace_logger import ProxyTraceLogger
 from .upstream_observation import iter_upstream_events
 
@@ -86,116 +86,6 @@ class _PrefetchedStreamIterator:
         close = getattr(self._stream, "close", None)
         if callable(close):
             close()
-
-
-class StreamPrivacyRestorer:
-    """按流式文本路径缓存半截占位符，并在完整后恢复。"""
-
-    def __init__(self, privacy_context: OutboundPrivacyContext | None) -> None:
-        self._privacy_context = privacy_context
-        self._pending_by_key: dict[tuple[Any, ...], str] = {}
-        self._template_by_key: dict[tuple[Any, ...], tuple[DownstreamChunk, tuple[Any, ...]]] = {}
-
-    @property
-    def enabled(self) -> bool:
-        return self._privacy_context is not None and self._privacy_context.enabled
-
-    def restore_chunk(self, chunk: DownstreamChunk) -> list[DownstreamChunk]:
-        if not self.enabled:
-            return [chunk]
-        if chunk.kind == "done":
-            return [*self.flush(), chunk]
-        payload = self._restore_value(
-            chunk.payload,
-            chunk=chunk,
-            path=(),
-            key_prefix=(chunk.event or "", chunk.kind),
-        )
-        if payload is chunk.payload:
-            return [chunk]
-        if isinstance(payload, (dict, list)):
-            return [DownstreamChunk(kind="json", payload=payload, event=chunk.event)]
-        return [DownstreamChunk(kind="text", payload=payload, event=chunk.event)]
-
-    def flush(self) -> list[DownstreamChunk]:
-        if not self.enabled or not self._pending_by_key:
-            return []
-        assert self._privacy_context is not None
-        chunks: list[DownstreamChunk] = []
-        for key, pending in list(self._pending_by_key.items()):
-            template = self._template_by_key.get(key)
-            if template is None:
-                continue
-            chunk, path = template
-            payload = self._replace_path(
-                chunk.payload,
-                path,
-                self._privacy_context.restore_text(pending),
-            )
-            if isinstance(payload, (dict, list)):
-                chunks.append(DownstreamChunk(kind="json", payload=payload, event=chunk.event))
-            else:
-                chunks.append(DownstreamChunk(kind="text", payload=payload, event=chunk.event))
-        self._pending_by_key.clear()
-        self._template_by_key.clear()
-        return chunks
-
-    def _restore_value(
-        self,
-        value: Any,
-        *,
-        chunk: DownstreamChunk,
-        path: tuple[Any, ...],
-        key_prefix: tuple[Any, ...],
-    ) -> Any:
-        if isinstance(value, str):
-            assert self._privacy_context is not None
-            key = (*key_prefix, *path)
-            combined = self._pending_by_key.pop(key, "") + value
-            restored, pending = self._privacy_context.restore_stream_text_fragment(combined)
-            if pending:
-                self._pending_by_key[key] = pending
-                self._template_by_key[key] = (chunk, path)
-            else:
-                self._template_by_key.pop(key, None)
-            return restored
-        if isinstance(value, dict):
-            changed = False
-            result: dict[Any, Any] = {}
-            for item_key, item_value in value.items():
-                restored_item = self._restore_value(
-                    item_value,
-                    chunk=chunk,
-                    path=(*path, item_key),
-                    key_prefix=key_prefix,
-                )
-                result[item_key] = restored_item
-                changed = changed or restored_item is not item_value
-            return result if changed else value
-        if isinstance(value, list):
-            changed = False
-            result: list[Any] = []
-            for index, item_value in enumerate(value):
-                restored_item = self._restore_value(
-                    item_value,
-                    chunk=chunk,
-                    path=(*path, index),
-                    key_prefix=key_prefix,
-                )
-                result.append(restored_item)
-                changed = changed or restored_item is not item_value
-            return result if changed else value
-        return value
-
-    def _replace_path(self, payload: Any, path: tuple[Any, ...], value: str) -> Any:
-        if not path:
-            return value
-        result = copy.deepcopy(payload)
-        current = result
-        for key in path[:-1]:
-            current = current[key]
-        current[path[-1]] = value
-        return result
 
 
 class ProxyResponseBuilder:
@@ -737,7 +627,7 @@ class ProxyResponseBuilder:
                 )
             guarded_payload = provider.apply_response_guard(request_ctx, translated_payload)
             body_to_send = translated_payload if guarded_payload is None else guarded_payload
-            body_to_send = self._restore_payload(body_to_send, privacy_context)
+            body_to_send = restore_display(body_to_send, privacy_context)
             response_body = encode_downstream_response_body(body_to_send, downstream_target_format)
             headers = self._filter_response_headers(getattr(response, "headers", {}))
             headers["Content-Type"] = self._resolve_nonstream_content_type(body_to_send, opened.content_type)
@@ -883,6 +773,10 @@ class ProxyResponseBuilder:
         privacy_context: OutboundPrivacyContext | None = None,
     ) -> Response:
         """把尚未提交下游的聚合错误转换为目标协议的普通响应。"""
+        if privacy_context is not None:
+            message = "Upstream stream failed"
+            error_payload = None
+            error_type = error_code = "upstream_error"
         payload = self._build_nonstream_error_payload(
             downstream_target_format=downstream_target_format,
             message=message,
@@ -890,7 +784,6 @@ class ProxyResponseBuilder:
             error_code=error_code,
             error_payload=error_payload,
         )
-        payload = self._restore_payload(payload, privacy_context)
         response_body = encode_downstream_response_body(payload, downstream_target_format)
         headers = self._filter_response_headers(raw_response_headers)
         headers["Content-Type"] = "application/json; charset=utf-8"
@@ -1036,7 +929,7 @@ class ProxyResponseBuilder:
                 )
             guarded_payload = provider.apply_response_guard(request_ctx, translated_payload)
             body_to_send = translated_payload if guarded_payload is None else guarded_payload
-            body_to_send = self._restore_payload(body_to_send, privacy_context)
+            body_to_send = restore_display(body_to_send, privacy_context)
 
             completion_meta = public_usage_meta(meta)
             if on_complete:
@@ -1089,8 +982,21 @@ class ProxyResponseBuilder:
         response = opened.response
         try:
             body = self._read_response_body(response)
-            summary = self._summarize_upstream_error(body, opened.content_type)
-            downstream_body = self._restore_response_bytes(body, privacy_context)
+            if privacy_context is not None:
+                summary = f"Upstream returned HTTP {opened.status_code}"
+                downstream_body = encode_downstream_response_body(
+                    self._build_nonstream_error_payload(
+                        downstream_target_format=downstream_target_format,
+                        message=summary,
+                        error_type="upstream_error",
+                        error_code="upstream_error",
+                        error_payload=None,
+                    ),
+                    downstream_target_format,
+                )
+            else:
+                summary = self._summarize_upstream_error(body, opened.content_type)
+                downstream_body = body
             log_method = self._logger.warning if opened.status_code < 500 else self._logger.error
             log_method(
                 "Upstream returned error: provider=%s transport=%s format=%s status=%s stream=%s error=%s",
@@ -1102,7 +1008,10 @@ class ProxyResponseBuilder:
                 summary or "<empty>",
             )
             headers = self._filter_response_headers(getattr(response, "headers", {}))
-            if opened.content_type:
+            if privacy_context is not None:
+                headers = {k: v for k, v in headers.items() if k.lower() == "retry-after"}
+                headers["Content-Type"] = "application/json; charset=utf-8"
+            elif opened.content_type:
                 headers["Content-Type"] = opened.content_type
             self._trace.log_entry(
                 stage="upstream_response",
@@ -1195,21 +1104,6 @@ class ProxyResponseBuilder:
         if isinstance(payload, (dict, list)):
             return DownstreamChunk(kind="json", payload=payload, event=chunk.event)
         return DownstreamChunk(kind="text", payload=payload, event=chunk.event)
-
-    @staticmethod
-    def _restore_payload(payload: Any, privacy_context: OutboundPrivacyContext | None) -> Any:
-        if privacy_context is None or not privacy_context.enabled:
-            return payload
-        return privacy_context.restore_payload(payload)
-
-    @staticmethod
-    def _restore_response_bytes(
-        payload: bytes,
-        privacy_context: OutboundPrivacyContext | None,
-    ) -> bytes:
-        if privacy_context is None or not privacy_context.enabled:
-            return payload
-        return privacy_context.restore_bytes(payload)
 
     @staticmethod
     def build_stream_error_chunks(

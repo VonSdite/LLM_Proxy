@@ -27,6 +27,40 @@ FIELD_TEST_WEBHOOK_URL = "https://hooks.slack.com/services/" + "T1/B1/verysecret
 
 
 class OutboundPrivacyServiceTests(unittest.TestCase):
+    def test_appending_messages_preserves_redacted_history_across_requests(self) -> None:
+        history = [
+            {"role": "user", "content": "person@example.com 192.0.2.1 person@example.com"},
+            {"role": "assistant", "content": "DATABASE_URL=postgres://user:pass@example.com/db"},
+        ]
+        first = OutboundPrivacyService().sanitize_request_body({"messages": history})
+        extended = {"messages": [*history, {"role": "user", "content": "password=Another123"}]}
+        second = OutboundPrivacyService().sanitize_request_body(extended)
+
+        self.assertTrue(first.context.enabled)
+        self.assertEqual(first.body["messages"], second.body["messages"][:-1])
+        self.assertEqual(extended, second.context.restore_payload(second.body))
+        extra = second.body["messages"][-1]["content"]
+        self.assertNotIn("Another123", extra)
+        self.assertEqual(extra, first.context.restore_text(extra))
+
+    def test_different_values_at_same_position_do_not_restore_each_other(self) -> None:
+        service = OutboundPrivacyService()
+        first = service.sanitize_request_body({"password": "first-password"})
+        second = service.sanitize_request_body({"password": "second-password"})
+        self.assertEqual(first.body, second.context.restore_payload(first.body))
+        self.assertEqual(second.body, first.context.restore_payload(second.body))
+
+    def test_copied_placeholder_is_not_restored_as_a_current_secret(self) -> None:
+        service = OutboundPrivacyService()
+        original = "person@example.com"
+        literal = service.sanitize_request_body({"input": original}).body["input"]
+        body = {"input": [original, f"quoted {literal}"]}
+        result = service.sanitize_request_body(body)
+        self.assertNotEqual(literal, result.body["input"][0])
+        self.assertEqual(f"quoted {literal}", result.body["input"][1])
+        self.assertEqual(body, result.context.restore_payload(result.body))
+        self.assertEqual(result.body, service.sanitize_request_body(body).body)
+
     def test_long_dotted_text_preserves_url_and_email_boundaries(self):
         message = (
             "build-id: "
@@ -42,14 +76,13 @@ class OutboundPrivacyServiceTests(unittest.TestCase):
         self.assertIn("2postgres://", text)
         self.assertEqual(message, result.context.restore_text(text))
 
-    def test_phone_like_nonce_does_not_split_a_placeholder(self):
+    def test_phone_like_suffix_does_not_split_a_placeholder(self):
         text = "contact person@example.com"
-        with patch(
-            "src.services.outbound_privacy.secrets.token_hex",
-            side_effect=("13512345678a", "a13333333333", "12345efabcde"),
-        ):
+        with patch("src.services.outbound_privacy.hashlib.blake2s") as digest:
+            digest.return_value.hexdigest.side_effect = ("13512345678a", "a13333333333", "12345efabcde")
             result = OutboundPrivacyService().sanitize_request_body({"input": text})
         value = result.body["input"].removeprefix("contact ")
+        self.assertTrue(value.endswith("_12345efabcde__"))
         self.assertIsNotNone(PLACEHOLDER_RE.fullmatch(value))
         self.assertEqual(1, result.context.replacement_count)
         for split in range(1, len(value)):

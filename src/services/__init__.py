@@ -5,8 +5,6 @@
 from .api_key_service import ApiKeyService
 from .auth_group_service import AuthGroupService
 from .authentication_service import AuthenticationService
-from .claude_oauth_service import ClaudeOAuthService
-from .claude_proxy_service import ClaudeProxyService
 from .codex_oauth_service import CodexOAuthAuthenticationError, CodexOAuthService
 from .codex_proxy_service import CodexProxyService
 from .llm_recording import LLMRecordingService
@@ -24,8 +22,6 @@ __all__ = [
     "AuthenticationService",
     "ApiKeyService",
     "AuthGroupService",
-    "ClaudeOAuthService",
-    "ClaudeProxyService",
     "CodexOAuthService",
     "CodexOAuthAuthenticationError",
     "CodexProxyService",

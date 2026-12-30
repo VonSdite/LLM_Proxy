@@ -23,13 +23,15 @@ llm_recording:
 
 ## 采集范围
 
-记录覆盖以下下游接口：
+开启安全脱敏的 Provider、Codex OAuth 与模型映射请求跳过输入和输出采集。映射存在启用脱敏的候选目标时，整条请求跳过采集。请求统计仍正常记录。
+
+支持采集以下下游接口。
 
 - `POST /v1/chat/completions`
 - `POST /v1/responses`
 - `POST /v1/messages`
 
-普通 Provider、Codex OAuth、Claude OAuth、模型映射、内部重试和目标回退共用一次客户端请求一条记录的语义。流式与非流式响应、文本、工具调用、工具参数碎片、请求携带的工具结果、拒绝、reasoning/thinking 和多候选输出均按对应协议结构保存。
+普通 Provider、Codex OAuth、模型映射、内部重试和目标回退共用一次客户端请求一条记录的语义。流式与非流式响应、文本、工具调用、工具参数碎片、请求携带的工具结果、拒绝、reasoning/thinking 和多候选输出均按对应协议结构保存。
 
 以下能力不生成 LLM 数据记录：
 
@@ -72,7 +74,7 @@ llm_recording:
 - 内部重试或模型映射回退使用最终产生下游结果的上游请求模型。
 - `response_model` 只读取上游实际响应，不使用请求模型或下游转换器默认值推测补齐。
 
-`upstream_protocol` 与客户端调用的下游接口协议独立。普通 Provider 使用其 `source_format`，Codex OAuth 使用 `openai_responses`，Claude OAuth 使用 `claude_chat`。内部重试或回退与 `request_model` 使用同一次最终上游调用的协议，不根据下游路由推测。
+`upstream_protocol` 与客户端调用的下游接口协议独立。普通 Provider 使用其 `source_format`，Codex OAuth 使用 `openai_responses`。内部重试或回退与 `request_model` 使用同一次最终上游调用的协议，不根据下游路由推测。
 
 ### 三种协议的输入与输出
 

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,7 @@ def build_upstream_request(
     auth_group_name: str | None,
     auth_entry_id: str | None,
     force_upstream_stream: bool = False,
+    finalize_body: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> BuiltUpstreamRequest:
     """构建经过翻译和 hook 后的上游请求。"""
     initial_stream = bool(request_data.get("stream", False))
@@ -82,9 +84,12 @@ def build_upstream_request(
     if final_stream != request_ctx.stream:
         request_ctx = replace(request_ctx, stream=final_stream)
 
+    ensure_upstream_usage_capture(provider.source_format, upstream_body, final_stream)
+    # 复核译码和 Hook 新增的内容，再对最终正文签名。
+    if finalize_body is not None:
+        upstream_body = finalize_body(upstream_body)
     if str(provider.source_format or "").strip().lower() == "claude_chat":
         resign_anthropic_messages_body_cch(upstream_body)
-    ensure_upstream_usage_capture(provider.source_format, upstream_body, final_stream)
     return BuiltUpstreamRequest(
         headers=headers,
         original_body=dict(request_data),

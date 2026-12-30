@@ -59,8 +59,7 @@ def make_service(directory):
     )
     mapping = SimpleNamespace(list_mapping_ids=lambda: ["smart-model"])
     codex = SimpleNamespace(list_model_names=lambda: ["codex/gpt-5.4"])
-    claude = SimpleNamespace(list_model_names=lambda: ["claude/claude-sonnet-4-6"])
-    return AgentConfigService(ctx, providers, keys, mapping, codex, claude, home=directory / "home")
+    return AgentConfigService(ctx, providers, keys, mapping, codex, home=directory / "home")
 
 
 def draft(agent="claude"):

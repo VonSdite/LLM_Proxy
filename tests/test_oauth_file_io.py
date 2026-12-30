@@ -12,7 +12,6 @@ import gevent
 import requests
 from gevent.monkey import get_original
 from src.config.provider_runtime_factory import ProviderRuntimeFactory
-from src.services.claude_oauth_service import ClaudeOAuthService
 from src.services.codex_oauth_service import CodexOAuthService
 from src.services.oauth_file_io import write_json_file
 from src.utils.blocking_io import run_blocking
@@ -30,49 +29,30 @@ class OAuthFileIOTests(unittest.TestCase):
         )
 
     def test_slow_auth_file_read_allows_heartbeat(self):
-        for service_type in (CodexOAuthService, ClaudeOAuthService):
-            with self.subTest(service=service_type.__name__):
-                service = service_type(self.context)
-                service._write_model_ids(["example"])
-                path = service._auth_dir / "example.json"
-                service._write_json_file(path, {"access_token": "example", "expired": "2999-01-01T00:00:00Z"})
-                original_open = Path.open
-                ticks, threads = [], []
-                get_ident = get_original("_thread", "get_ident")
-                caller = get_ident()
-
-                def slow_open(target, *args, **kwargs):
-                    if target == path:
-                        threads.append(get_ident())
-                        get_original("time", "sleep")(0.1)
-                    return original_open(target, *args, **kwargs)
-
-                timer = gevent.spawn_later(0.02, ticks.append, True)
-                try:
-                    with patch.object(Path, "open", slow_open):
-                        candidates = service.iter_auth_candidates_for_model("example")
-                    self.assertEqual(1, len(candidates))
-                    self.assertEqual([True], ticks)
-                    self.assertTrue(threads and all(thread != caller for thread in threads))
-                finally:
-                    timer.kill()
-
-    def test_concurrent_claude_requests_share_one_expired_token_refresh(self):
-        service = ClaudeOAuthService(self.context)
+        service = CodexOAuthService(self.context)
+        service._write_model_ids(["example"])
         path = service._auth_dir / "example.json"
-        service._write_json_file(
-            path, {"access_token": "old", "refresh_token": "rotate", "expired": "2000-01-01T00:00:00Z"}
-        )
+        service._write_json_file(path, {"access_token": "example", "expired": "2999-01-01T00:00:00Z"})
+        original_open = Path.open
+        ticks, threads = [], []
+        get_ident = get_original("_thread", "get_ident")
+        caller = get_ident()
 
-        def refresh(*args, **kwargs):
-            gevent.sleep(0.03)
-            return SimpleNamespace(status_code=200, json=lambda: {"access_token": "new", "expires_in": 3600})
+        def slow_open(target, *args, **kwargs):
+            if target == path:
+                threads.append(get_ident())
+                get_original("time", "sleep")(0.1)
+            return original_open(target, *args, **kwargs)
 
-        with patch.object(service, "_request_with_proxy_warning_retry", side_effect=refresh) as network:
-            jobs = [gevent.spawn(service._build_auth_candidate, path) for _ in range(10)]
-            gevent.joinall(jobs, timeout=3, raise_error=True)
-            self.assertTrue(all(job.ready() and job.value and job.value.access_token == "new" for job in jobs))
-            self.assertEqual(1, network.call_count)
+        timer = gevent.spawn_later(0.02, ticks.append, True)
+        try:
+            with patch.object(Path, "open", slow_open):
+                candidates = service.iter_auth_candidates_for_model("example")
+            self.assertEqual(1, len(candidates))
+            self.assertEqual([True], ticks)
+            self.assertTrue(threads and all(thread != caller for thread in threads))
+        finally:
+            timer.kill()
 
     def test_close_stops_periodic_and_delayed_quota_refreshes(self):
         service = CodexOAuthService(self.context, log_repository=SimpleNamespace())
@@ -93,47 +73,43 @@ class OAuthFileIOTests(unittest.TestCase):
             refresh.assert_not_called()
 
     def test_oauth_control_request_has_a_total_deadline(self):
-        for service_type, module in ((CodexOAuthService, "codex"), (ClaudeOAuthService, "claude")):
-            with self.subTest(service=module):
-                service = service_type(self.context)
-                service._config_manager = None
-                ticks, deadlines = [], []
+        service = CodexOAuthService(self.context)
+        service._config_manager = None
+        ticks, deadlines = [], []
 
-                def short_deadline(seconds, exception):
-                    deadlines.append(seconds)
-                    return gevent.Timeout(0.03, exception)
+        def short_deadline(seconds, exception):
+            deadlines.append(seconds)
+            return gevent.Timeout(0.03, exception)
 
-                def slow_request(*args, **kwargs):
-                    gevent.sleep(1)
+        def slow_request(*args, **kwargs):
+            gevent.sleep(1)
 
-                timer = gevent.spawn_later(0.01, ticks.append, True)
-                try:
-                    with (
-                        patch(f"src.services.{module}_oauth_service.Timeout", short_deadline),
-                        patch.object(requests.Session, "request", slow_request),
-                        self.assertRaises(requests.exceptions.Timeout),
-                    ):
-                        service._request_with_proxy_warning_retry("POST", "https://example.com/token", timeout=30)
-                    self.assertEqual([30], deadlines)
-                    self.assertEqual([True], ticks)
-                finally:
-                    timer.kill()
+        timer = gevent.spawn_later(0.01, ticks.append, True)
+        try:
+            with (
+                patch("src.services.codex_oauth_service.Timeout", short_deadline),
+                patch.object(requests.Session, "request", slow_request),
+                self.assertRaises(requests.exceptions.Timeout),
+            ):
+                service._request_with_proxy_warning_retry("POST", "https://example.com/token", timeout=30)
+            self.assertEqual([30], deadlines)
+            self.assertEqual([True], ticks)
+        finally:
+            timer.kill()
 
     def test_state_updates_preserve_each_account_and_last_success_pointer(self):
-        for service_type in (CodexOAuthService, ClaudeOAuthService):
-            with self.subTest(service=service_type.__name__):
-                service = service_type(self.context)
-                jobs = [
-                    gevent.spawn(service._update_auth_file_state, f"account-{index}.json", {"value": index})
-                    for index in range(20)
-                ]
-                jobs.append(gevent.spawn(service._remember_last_success_auth_file, "account-0.json"))
-                gevent.joinall(jobs, timeout=5, raise_error=True)
-                self.assertTrue(all(job.ready() for job in jobs))
-                state = service._load_auth_file_state()
-                self.assertEqual(20, len(state["files"]))
-                self.assertEqual("account-0.json", state["last_success_auth_file"])
-                self.assertEqual(set(range(20)), {item["value"] for item in state["files"].values()})
+        service = CodexOAuthService(self.context)
+        jobs = [
+            gevent.spawn(service._update_auth_file_state, f"account-{index}.json", {"value": index})
+            for index in range(20)
+        ]
+        jobs.append(gevent.spawn(service._remember_last_success_auth_file, "account-0.json"))
+        gevent.joinall(jobs, timeout=5, raise_error=True)
+        self.assertTrue(all(job.ready() for job in jobs))
+        state = service._load_auth_file_state()
+        self.assertEqual(20, len(state["files"]))
+        self.assertEqual("account-0.json", state["last_success_auth_file"])
+        self.assertEqual(set(range(20)), {item["value"] for item in state["files"].values()})
 
     def test_waiting_state_writers_leave_native_workers_available(self):
         service = CodexOAuthService(self.context)

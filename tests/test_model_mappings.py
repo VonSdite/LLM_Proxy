@@ -218,7 +218,6 @@ class ModelMappingServiceTests(unittest.TestCase):
             runtime_ids=("gpt_text",),
             image_runtime_ids=("gpt_image",),
         )
-        self.claude_service = FakeOAuthService(catalog_ids=("claude_text",), runtime_ids=("claude_text",))
         self.repository = ModelMappingRepository(create_connection_factory(root_path / "mappings.db"))
         self.ctx = AppContext(
             logger=FakeLogger(),
@@ -237,7 +236,6 @@ class ModelMappingServiceTests(unittest.TestCase):
             self.repository,
             provider_manager=self.provider_manager,
             codex_oauth_service=self.codex_service,
-            claude_oauth_service=self.claude_service,
         )
 
     @staticmethod
@@ -255,7 +253,6 @@ class ModelMappingServiceTests(unittest.TestCase):
         for mapping_id, source in (
             ("gpt_text", "Codex OAuth"),
             ("gpt_image", "Codex OAuth 图片"),
-            ("claude_text", "Claude OAuth"),
         ):
             with self.subTest(mapping_id=mapping_id):
                 mapping = self.service.create_mapping(self._mapping_payload(mapping_id))
@@ -292,11 +289,9 @@ class ModelMappingServiceTests(unittest.TestCase):
             self.assertEqual(("other_model", "public_model"), self.service.list_mapping_ids())
             with (
                 patch.object(self.codex_service, "list_model_names") as codex,
-                patch.object(self.claude_service, "list_model_names") as claude,
             ):
                 selected = self.service.acquire_target("public_model")
                 codex.assert_not_called()
-                claude.assert_not_called()
             self.service.record_success(selected)
             self.assertEqual("alpha/fast", self.service.get_mapping("public_model")["current_target_model_id"])
 
@@ -518,7 +513,6 @@ class ModelMappingServiceTests(unittest.TestCase):
         self.assertNotIn("disabled/hidden", targets)
         self.assertIn("gpt_text", targets)
         self.assertIn("gpt_image", targets)
-        self.assertIn("claude_text", targets)
 
     def test_oauth_catalog_target_is_not_marked_unavailable_without_runtime_auth_file(self) -> None:
         self.codex_service.catalog_ids = ("gpt_text", "gpt-5.6-sol")
@@ -816,7 +810,6 @@ class ModelMappingServiceTests(unittest.TestCase):
             second_repository,
             provider_manager=self.provider_manager,
             codex_oauth_service=self.codex_service,
-            claude_oauth_service=self.claude_service,
         )
         result = imported_service.import_mappings(exported)
         imported = imported_service.get_mapping("public_model")
@@ -849,7 +842,6 @@ class ModelMappingServiceTests(unittest.TestCase):
             imported_repository,
             provider_manager=self.provider_manager,
             codex_oauth_service=self.codex_service,
-            claude_oauth_service=self.claude_service,
         )
 
         result = imported_service.import_mappings(
@@ -1036,13 +1028,11 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
         controller._model_mapping_service = self.service
         controller._provider_manager = self.provider_manager
         controller._codex_proxy_service = None
-        controller._claude_proxy_service = None
 
-        provider, is_codex, is_claude, is_mapping = controller._resolve_model_route("gpt_text")
+        provider, is_codex, is_mapping = controller._resolve_model_route("gpt_text")
 
         self.assertIsNone(provider)
         self.assertFalse(is_codex)
-        self.assertFalse(is_claude)
         self.assertTrue(is_mapping)
         self.assertEqual([], self.provider_manager.lookup_ids)
 
@@ -1051,27 +1041,29 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
         outcomes: dict[str, Any],
         calls: list[str],
     ) -> ProxyController:
-        self.provider_manager.model_ids = ("alpha/fast", "gpt_text", "claude_text")
-        self.provider_manager.providers = {"alpha/fast": SimpleNamespace(name="alpha")}
+        self.provider_manager.model_ids = ("alpha/fast", "gpt_text", "beta/backup")
+        self.provider_manager.providers = {
+            "alpha/fast": SimpleNamespace(name="alpha"),
+            "beta/backup": SimpleNamespace(name="beta"),
+        }
         self.codex_service.runtime_ids = ("gpt_text",)
-        self.claude_service.runtime_ids = ("claude_text",)
         controller = object.__new__(ProxyController)
         controller._logger = FakeLogger()
         controller._provider_manager = self.provider_manager
         controller._model_mapping_service = self.service
         controller._proxy_service = FakeMappedProxyService(outcomes, calls)
         controller._codex_proxy_service = FakeMappedOAuthProxyService(("gpt_text",), outcomes, calls)
-        controller._claude_proxy_service = FakeMappedOAuthProxyService(("claude_text",), outcomes, calls)
         return controller
 
     def _create_cross_type_mapping(self) -> None:
+        self.provider_manager.model_ids = ("alpha/fast", "beta/backup")
         self.service.create_mapping(
             {
                 "id": "public_model",
                 "targets": [
                     {"model_id": "alpha/fast", "priority": 30},
                     {"model_id": "gpt_text", "priority": 20},
-                    {"model_id": "claude_text", "priority": 10},
+                    {"model_id": "beta/backup", "priority": 10},
                 ],
             }
         )
@@ -1093,7 +1085,29 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
         assert response is not None
         return response
 
-    def test_cross_type_failover_records_429_and_redirect_then_uses_claude(self) -> None:
+    def test_mapping_fallback_keeps_first_provider_privacy(self):
+        calls = []
+        protected = []
+
+        def first(kwargs):
+            protected.append(kwargs["force_safe_desensitization"])
+            return Response("limited", status=429), 429, None
+
+        def second(kwargs):
+            protected.append(kwargs["force_safe_desensitization"])
+            return Response("ok", status=200), 200, None
+
+        controller = self._build_controller({"alpha/fast": first, "gpt_text": second}, calls)
+        self.provider_manager.get_provider_view = lambda name: SimpleNamespace(
+            safe_desensitization_enabled=name == "alpha"
+        )
+        self._create_cross_type_mapping()
+        self.assertTrue(self.service.protects_payload("public_model"))
+        self._proxy(controller, [])
+        self.assertEqual(["alpha/fast", "gpt_text"], calls)
+        self.assertEqual([True, True], protected)
+
+    def test_cross_type_failover_records_429_and_redirect_then_uses_backup_provider(self) -> None:
         calls: list[str] = []
         completed: list[dict[str, Any]] = []
         outcomes = {
@@ -1107,7 +1121,7 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
                     details={"upstream_status": 302},
                 ),
             ),
-            "claude_text": (Response("ok", status=200), 200, None),
+            "beta/backup": (Response("ok", status=200), 200, None),
         }
         controller = self._build_controller(outcomes, calls)
         self._create_cross_type_mapping()
@@ -1117,14 +1131,14 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
         assert mapping is not None
         targets = {target["model_id"]: target for target in mapping["targets"]}
 
-        self.assertEqual(["alpha/fast", "gpt_text", "claude_text"], calls)
+        self.assertEqual(["alpha/fast", "gpt_text", "beta/backup"], calls)
         self.assertEqual(b"ok", response.get_data())
         self.assertEqual("cooldown", targets["alpha/fast"]["status"])
         self.assertEqual(302, targets["gpt_text"]["last_status_code"])
         self.assertEqual("auto_disabled", targets["gpt_text"]["status"])
-        self.assertEqual("claude_text", mapping["current_target_model_id"])
-        self.assertEqual("claude_text", completed[0]["response_model"])
-        self.assertEqual("claude_text", completed[0]["target_model_id"])
+        self.assertEqual("beta/backup", mapping["current_target_model_id"])
+        self.assertEqual("beta/backup", completed[0]["response_model"])
+        self.assertEqual("beta/backup", completed[0]["target_model_id"])
 
     def test_provider_403_cools_target_records_response_message_and_switches(self) -> None:
         calls: list[str] = []
@@ -1140,7 +1154,7 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
                 None,
             ),
             "gpt_text": (Response("ok", status=200), 200, None),
-            "claude_text": (Response("unexpected", status=200), 200, None),
+            "beta/backup": (Response("unexpected", status=200), 200, None),
         }
         controller = self._build_controller(outcomes, calls)
         self._create_cross_type_mapping()
@@ -1173,7 +1187,7 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
                     response_headers={"Retry-After": "3600"},
                 ),
             ),
-            "claude_text": (Response("ok", status=200), 200, None),
+            "beta/backup": (Response("ok", status=200), 200, None),
         }
         controller = self._build_controller(outcomes, calls)
         self.service.create_mapping(
@@ -1181,7 +1195,7 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
                 "id": "public_model",
                 "targets": [
                     {"model_id": "gpt_text", "priority": 20},
-                    {"model_id": "claude_text", "priority": 10},
+                    {"model_id": "beta/backup", "priority": 10},
                 ],
             }
         )
@@ -1189,7 +1203,7 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
         self._proxy(controller, completed)
         target = self.service.get_mapping("public_model")["targets"][0]
 
-        self.assertEqual(["gpt_text", "claude_text"], calls)
+        self.assertEqual(["gpt_text", "beta/backup"], calls)
         self.assertEqual("cooldown", target["status"])
         self.assertEqual("codex_quota_exhausted", target["disabled_reason"])
         self.assertEqual("codex_quota_exhausted", target["last_error_type"])
@@ -1247,7 +1261,7 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
         outcomes = {
             "alpha/fast": complete_with_actual_model,
             "gpt_text": (Response("unexpected", status=200), 200, None),
-            "claude_text": (Response("unexpected", status=200), 200, None),
+            "beta/backup": (Response("unexpected", status=200), 200, None),
         }
         controller = self._build_controller(outcomes, calls)
         self._create_cross_type_mapping()
@@ -1264,7 +1278,7 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
         outcomes = {
             "alpha/fast": RuntimeError("provider failed"),
             "gpt_text": (Response("ok", status=200), 200, None),
-            "claude_text": (Response("unexpected", status=200), 200, None),
+            "beta/backup": (Response("unexpected", status=200), 200, None),
         }
         controller = self._build_controller(outcomes, calls)
         self._create_cross_type_mapping()
@@ -1294,7 +1308,7 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
         outcomes = {
             "alpha/fast": (Response("failed", status=500), 500, None),
             "gpt_text": (Response("unexpected", status=200), 200, None),
-            "claude_text": (Response("unexpected", status=200), 200, None),
+            "beta/backup": (Response("unexpected", status=200), 200, None),
         }
         controller = self._build_controller(outcomes, calls)
 
@@ -1335,7 +1349,7 @@ class ModelMappingProxyControllerTests(ModelMappingServiceTests):
         outcomes = {
             "alpha/fast": committed_stream,
             "gpt_text": (Response("ok", status=200), 200, None),
-            "claude_text": (Response("unexpected", status=200), 200, None),
+            "beta/backup": (Response("unexpected", status=200), 200, None),
         }
         controller = self._build_controller(outcomes, calls)
         self._create_cross_type_mapping()

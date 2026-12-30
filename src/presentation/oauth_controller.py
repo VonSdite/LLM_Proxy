@@ -10,7 +10,7 @@ from flask import jsonify, request, send_file
 from flask.typing import ResponseReturnValue
 
 from ..application.app_context import AppContext
-from ..services import AuthenticationService, ClaudeOAuthService, CodexOAuthAuthenticationError, CodexOAuthService
+from ..services import AuthenticationService, CodexOAuthAuthenticationError, CodexOAuthService
 from .controller_utils import get_json_object
 from .decorators import require_authentication
 
@@ -22,13 +22,11 @@ class OAuthController:
         self,
         ctx: AppContext,
         codex_oauth_service: CodexOAuthService,
-        claude_oauth_service: ClaudeOAuthService,
         auth_service: AuthenticationService,
     ):
         self._app = ctx.flask_app
         self._logger = ctx.logger
         self._codex_oauth_service = codex_oauth_service
-        self._claude_oauth_service = claude_oauth_service
         self._auth_service = auth_service
         self._register_routes()
 
@@ -75,21 +73,6 @@ class OAuthController:
         self._app.route("/api/oauth/codex/image-models/<path:model_id>", methods=["DELETE"])(
             auth(self.delete_codex_image_model)
         )
-        self._app.route("/api/oauth/claude/session", methods=["POST"])(auth(self.create_claude_session))
-        self._app.route("/api/oauth/claude/callback", methods=["POST"])(auth(self.complete_claude_callback))
-        self._app.route("/api/oauth/claude/auth-files", methods=["GET"])(auth(self.list_claude_auth_files))
-        self._app.route("/api/oauth/claude/auth-files/export", methods=["POST"])(auth(self.export_claude_auth_files))
-        self._app.route("/api/oauth/claude/auth-files/import", methods=["POST"])(auth(self.import_claude_auth_files))
-        self._app.route("/api/oauth/claude/auth-files/<name>/disable", methods=["POST"])(
-            auth(self.disable_claude_auth_file)
-        )
-        self._app.route("/api/oauth/claude/auth-files/<name>/enable", methods=["POST"])(
-            auth(self.enable_claude_auth_file)
-        )
-        self._app.route("/api/oauth/claude/auth-files/<name>", methods=["DELETE"])(auth(self.delete_claude_auth_file))
-        self._app.route("/api/oauth/claude/models", methods=["GET"])(auth(self.list_claude_models))
-        self._app.route("/api/oauth/claude/models", methods=["POST"])(auth(self.add_claude_model))
-        self._app.route("/api/oauth/claude/models/<path:model_id>", methods=["DELETE"])(auth(self.delete_claude_model))
 
     def create_codex_session(self) -> ResponseReturnValue:
         try:
@@ -111,38 +94,11 @@ class OAuthController:
             self._logger.error("Error completing Codex OAuth callback: %s", exc)
             return jsonify({"error": str(exc)}), 500
 
-    def create_claude_session(self) -> ResponseReturnValue:
-        try:
-            result = self._claude_oauth_service.start_login()
-            return jsonify(result)
-        except Exception as exc:
-            self._logger.error("Error creating Claude OAuth session: %s", exc)
-            return jsonify({"error": str(exc)}), 500
-
-    def complete_claude_callback(self) -> ResponseReturnValue:
-        try:
-            payload = get_json_object()
-            callback_url = str(payload.get("callback_url") or payload.get("redirect_url") or "").strip()
-            result = self._claude_oauth_service.complete_login(callback_url)
-            return jsonify(result)
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except Exception as exc:
-            self._logger.error("Error completing Claude OAuth callback: %s", exc)
-            return jsonify({"error": str(exc)}), 500
-
     def list_codex_auth_files(self) -> ResponseReturnValue:
         try:
             return jsonify(self._codex_oauth_service.list_auth_files())
         except Exception as exc:
             self._logger.error("Error listing Codex OAuth auth files: %s", exc)
-            return jsonify({"error": str(exc)}), 500
-
-    def list_claude_auth_files(self) -> ResponseReturnValue:
-        try:
-            return jsonify(self._claude_oauth_service.list_auth_files())
-        except Exception as exc:
-            self._logger.error("Error listing Claude OAuth auth files: %s", exc)
             return jsonify({"error": str(exc)}), 500
 
     def disable_codex_auth_file(self, name: str) -> ResponseReturnValue:
@@ -158,21 +114,6 @@ class OAuthController:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
             self._logger.error("Error updating Codex OAuth auth file enabled state: %s", exc)
-            return jsonify({"error": str(exc)}), 500
-
-    def disable_claude_auth_file(self, name: str) -> ResponseReturnValue:
-        return self._set_claude_auth_file_enabled(name, False)
-
-    def enable_claude_auth_file(self, name: str) -> ResponseReturnValue:
-        return self._set_claude_auth_file_enabled(name, True)
-
-    def _set_claude_auth_file_enabled(self, name: str, enabled: bool) -> ResponseReturnValue:
-        try:
-            return jsonify(self._claude_oauth_service.set_auth_file_enabled(name, enabled))
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except Exception as exc:
-            self._logger.error("Error updating Claude OAuth auth file enabled state: %s", exc)
             return jsonify({"error": str(exc)}), 500
 
     def get_codex_auth_file_quota(self, name: str) -> ResponseReturnValue:
@@ -248,17 +189,6 @@ class OAuthController:
             self._logger.error("Error exporting Codex OAuth auth files: %s", exc)
             return jsonify({"error": str(exc)}), 500
 
-    def export_claude_auth_files(self) -> ResponseReturnValue:
-        try:
-            payload = get_json_object()
-            result = self._claude_oauth_service.export_auth_files(self._get_export_auth_file_names(payload))
-            return self._send_auth_file_export(result.content, result.filename)
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except Exception as exc:
-            self._logger.error("Error exporting Claude OAuth auth files: %s", exc)
-            return jsonify({"error": str(exc)}), 500
-
     def import_codex_auth_files(self) -> ResponseReturnValue:
         try:
             result = self._codex_oauth_service.import_auth_files(self._get_uploaded_auth_files())
@@ -267,16 +197,6 @@ class OAuthController:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
             self._logger.error("Error importing Codex OAuth auth files: %s", exc)
-            return jsonify({"error": str(exc)}), 500
-
-    def import_claude_auth_files(self) -> ResponseReturnValue:
-        try:
-            result = self._claude_oauth_service.import_auth_files(self._get_uploaded_auth_files())
-            return jsonify(result.to_dict())
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except Exception as exc:
-            self._logger.error("Error importing Claude OAuth auth files: %s", exc)
             return jsonify({"error": str(exc)}), 500
 
     @staticmethod
@@ -320,42 +240,6 @@ class OAuthController:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
             self._logger.error("Error deleting Codex OAuth auth file: %s", exc)
-            return jsonify({"error": str(exc)}), 500
-
-    def delete_claude_auth_file(self, name: str) -> ResponseReturnValue:
-        try:
-            return jsonify(self._claude_oauth_service.delete_auth_file(name))
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except Exception as exc:
-            self._logger.error("Error deleting Claude OAuth auth file: %s", exc)
-            return jsonify({"error": str(exc)}), 500
-
-    def list_claude_models(self) -> ResponseReturnValue:
-        try:
-            return jsonify(self._claude_oauth_service.list_models())
-        except Exception as exc:
-            self._logger.error("Error listing Claude OAuth models: %s", exc)
-            return jsonify({"error": str(exc)}), 500
-
-    def add_claude_model(self) -> ResponseReturnValue:
-        try:
-            payload = get_json_object()
-            model_id = str(payload.get("model_id") or payload.get("id") or "").strip()
-            return jsonify(self._claude_oauth_service.add_model(model_id))
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except Exception as exc:
-            self._logger.error("Error adding Claude OAuth model: %s", exc)
-            return jsonify({"error": str(exc)}), 500
-
-    def delete_claude_model(self, model_id: str) -> ResponseReturnValue:
-        try:
-            return jsonify(self._claude_oauth_service.delete_model(model_id))
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except Exception as exc:
-            self._logger.error("Error deleting Claude OAuth model: %s", exc)
             return jsonify({"error": str(exc)}), 500
 
     def list_codex_models(self) -> ResponseReturnValue:

@@ -93,14 +93,19 @@ class OAuthControllerAuthFileEnabledRouteTests(unittest.TestCase):
             flask_app=app,
         )
         self.codex_service = FakeOAuthService()
-        self.claude_service = FakeOAuthService()
         self.controller = OAuthController(
             ctx,
             self.codex_service,  # type: ignore[arg-type]
-            self.claude_service,  # type: ignore[arg-type]
             FakeAuthService(),  # type: ignore[arg-type]
         )
         self.client = app.test_client()
+
+    def test_only_codex_management_endpoints_are_registered(self) -> None:
+        endpoints = [
+            rule.rule for rule in self.client.application.url_map.iter_rules() if rule.rule.startswith("/api/oauth/")
+        ]
+        self.assertIn("/api/oauth/codex/models", endpoints)
+        self.assertTrue(all(path.startswith("/api/oauth/codex/") for path in endpoints))
 
     def test_codex_enable_and_disable_routes_update_auth_file_state(self) -> None:
         disable_response = self.client.post("/api/oauth/codex/auth-files/codex-demo.json/disable")
@@ -113,19 +118,6 @@ class OAuthControllerAuthFileEnabledRouteTests(unittest.TestCase):
         self.assertEqual(
             [("codex-demo.json", False), ("codex-demo.json", True)],
             self.codex_service.enabled_calls,
-        )
-
-    def test_claude_enable_and_disable_routes_update_auth_file_state(self) -> None:
-        disable_response = self.client.post("/api/oauth/claude/auth-files/claude-demo.json/disable")
-        enable_response = self.client.post("/api/oauth/claude/auth-files/claude-demo.json/enable")
-
-        self.assertEqual(200, disable_response.status_code)
-        self.assertTrue(disable_response.get_json()["disabled"])
-        self.assertEqual(200, enable_response.status_code)
-        self.assertFalse(enable_response.get_json()["disabled"])
-        self.assertEqual(
-            [("claude-demo.json", False), ("claude-demo.json", True)],
-            self.claude_service.enabled_calls,
         )
 
     def test_enabled_route_returns_bad_request_for_unknown_auth_file(self) -> None:

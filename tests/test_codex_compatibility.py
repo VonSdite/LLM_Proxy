@@ -525,6 +525,31 @@ class CodexCompatibilityTests(unittest.TestCase):
         self.assertIsNone(decode_codex_reasoning("foreign#payload"))
         self.assertIsNone(decode_codex_reasoning("codex#invalid"))
 
+    def test_privacy_scopes_session_metadata_headers_and_history(self):
+        self.service = CodexProxyService(
+            build_context(Path(self.directory.name), FakeConfigManager(oauth_safe_desensitization_enabled=True)),
+            self.oauth,
+        )
+
+        def invoke(caller, session):
+            body = request_body("openai_responses")
+            body["metadata"] = {"session_id": session}
+            body["input"][0]["content"][0]["text"] = "contact demo@example.com"
+            with patch("src.services.codex_proxy_service.requests.post", return_value=sse_response([])) as post:
+                self.invoke(body, "openai_responses", replay_identity=caller)
+            sent = post.call_args.kwargs
+            self.assertNotIn("@example.com", str(sent))
+            self.assertEqual(sent["headers"]["Session-Id"], sent["headers"]["Session_id"])
+            self.assertEqual(sent["headers"]["Session-Id"], sent["json"]["prompt_cache_key"])
+            return sent["json"]
+
+        a = invoke("api_key:1", "alpha@example.com")
+        self.assertEqual(a, invoke("api_key:1", "alpha@example.com"))
+        b = invoke("api_key:2", "alpha@example.com")
+        self.assertNotEqual(a["prompt_cache_key"], b["prompt_cache_key"])
+        self.assertNotEqual(a["input"], b["input"])
+        self.assertNotEqual(a["prompt_cache_key"], invoke("api_key:1", "beta@example.com")["prompt_cache_key"])
+
     def test_privacy_preserves_signed_history(self):
         service = CodexProxyService(
             build_context(Path(self.directory.name), FakeConfigManager(oauth_safe_desensitization_enabled=True)),

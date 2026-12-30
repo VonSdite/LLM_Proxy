@@ -19,7 +19,6 @@ from ..hooks import HookAbortError
 from ..proxy_core.limits import UPSTREAM_START, ProxyInterrupted
 from ..proxy_core.stream_frames import StreamEventTooLarge
 from ..services.api_key_service import ApiKeyRequestError
-from ..services.claude_proxy_service import CLAUDE_PROVIDER_NAME
 from ..services.codex_proxy_service import CODEX_PROVIDER_NAME
 from ..services.model_mapping_service import SelectedModelMappingTarget
 from ..services.proxy_service import ProxyErrorInfo
@@ -67,18 +66,6 @@ class CodexProxyServiceLike(Protocol):
     ) -> tuple[Response | None, int, ProxyErrorInfo | None]: ...
 
     def proxy_image_request(
-        self,
-        *args: Any,
-        **kwargs: Any,
-    ) -> tuple[Response | None, int, ProxyErrorInfo | None]: ...
-
-
-class ClaudeProxyServiceLike(Protocol):
-    def has_model(self, model_name: str) -> bool: ...
-
-    def list_model_names(self) -> Iterable[str]: ...
-
-    def proxy_request(
         self,
         *args: Any,
         **kwargs: Any,
@@ -167,6 +154,8 @@ class ModelMappingServiceLike(Protocol):
 
     def has_mapping(self, mapping_id: str) -> bool: ...
 
+    def protects_payload(self, mapping_id: str) -> bool: ...
+
     def acquire_target(
         self, mapping_id: str, excluded_target_ids: Iterable[str] = ()
     ) -> SelectedModelMappingTarget: ...
@@ -195,7 +184,6 @@ class ProxyController:
         log_service: LogServiceLike,
         provider_manager: ProviderManagerLike,
         codex_proxy_service: CodexProxyServiceLike | None = None,
-        claude_proxy_service: ClaudeProxyServiceLike | None = None,
         api_key_service: ApiKeyServiceLike | None = None,
         model_mapping_service: ModelMappingServiceLike | None = None,
         llm_recording_service: Any = None,
@@ -205,7 +193,6 @@ class ProxyController:
         self._config_manager: ConfigManagerLike = ctx.config_manager
         self._proxy_service = proxy_service
         self._codex_proxy_service = codex_proxy_service
-        self._claude_proxy_service = claude_proxy_service
         self._user_service = user_service
         self._log_service = log_service
         self._provider_manager = provider_manager
@@ -213,6 +200,20 @@ class ProxyController:
         self._model_mapping_service = model_mapping_service
         self._llm_recording_service = llm_recording_service
         self._register_routes()
+
+    def _protect_payload(self, model: str, mapped: bool, provider: Any = None) -> bool:
+        """开启脱敏的路由不采集原始请求、训练记录或已还原的响应。"""
+        if mapped:
+            if not any(
+                getattr(self._config_manager, name, lambda: False)()
+                for name in ("is_llm_request_debug_enabled", "is_llm_recording_enabled")
+            ):
+                return False
+            check = getattr(self._model_mapping_service, "protects_payload", None)
+            return bool(check and check(model))
+        if provider is not None:
+            return bool(getattr(provider, "safe_desensitization_enabled", False))
+        return bool(getattr(self._config_manager, "is_oauth_safe_desensitization_enabled", lambda: False)())
 
     def _log_downstream_request_trace_safe(
         self,
@@ -227,6 +228,8 @@ class ProxyController:
         request_model: str | None = None,
         target_format: str | None = None,
     ) -> None:
+        if not trace_id:
+            return
         try:
             trace_method = getattr(self._proxy_service, "log_downstream_request_trace")
             trace_method(
@@ -262,6 +265,8 @@ class ProxyController:
         target_format: str | None = None,
         error_type: str | None = None,
     ) -> None:
+        if not trace_id:
+            return
         try:
             trace_method = getattr(self._proxy_service, "log_downstream_response_trace")
             trace_method(
@@ -715,6 +720,8 @@ class ProxyController:
             trace_id = uuid4().hex
             if is_model_mapping:
                 provider_name = "model_mapping"
+            if self._protect_payload(model_name, is_model_mapping):
+                trace_id = None
             self._log_downstream_request_trace_safe(
                 trace_id=trace_id,
                 start_line=self._build_request_start_line(request.method, request.full_path),
@@ -928,8 +935,8 @@ class ProxyController:
                 )
 
             model_name = model_name_value.strip()
-            provider, is_codex_model, is_claude_model, is_model_mapping = self._resolve_model_route(model_name)
-            if provider is None and not (is_codex_model or is_claude_model or is_model_mapping):
+            provider, is_codex_model, is_model_mapping = self._resolve_model_route(model_name)
+            if provider is None and not (is_codex_model or is_model_mapping):
                 self._logger.warning("Proxy rejected: unknown model=%r route=%s", model_name, route_name)
                 return self._error_response(
                     f"Unknown model: {model_name}",
@@ -1005,8 +1012,6 @@ class ProxyController:
             provider_name = getattr(provider, "name", None)
             if is_codex_model:
                 provider_name = CODEX_PROVIDER_NAME
-            elif is_claude_model:
-                provider_name = CLAUDE_PROVIDER_NAME
             elif is_model_mapping:
                 provider_name = "model_mapping"
 
@@ -1023,6 +1028,9 @@ class ProxyController:
             if denial_response is not None:
                 return denial_response
             trace_id = uuid4().hex
+            protect_payload = self._protect_payload(model_name, is_model_mapping, provider)
+            if protect_payload:
+                trace_id = None
             self._log_downstream_request_trace_safe(
                 trace_id=trace_id,
                 start_line=self._build_request_start_line(request.method, request.full_path),
@@ -1038,13 +1046,20 @@ class ProxyController:
             api_key_id = self._get_api_key_id(api_key)
 
             replay_identity = f"api_key:{api_key_id}" if api_key_id is not None else f"ip:{client_ip}"
+            if api_key_id is None and user and user.get("id") is not None:
+                replay_identity = f"user:{user['id']}"
 
             capture = None
-            if self._llm_recording_service is not None and route_name in {
-                "chat_completions",
-                "responses",
-                "messages",
-            }:
+            if (
+                not protect_payload
+                and self._llm_recording_service is not None
+                and route_name
+                in {
+                    "chat_completions",
+                    "responses",
+                    "messages",
+                }
+            ):
                 try:
                     capture = self._llm_recording_service.start_request(request_data, resolved_target_format)
                 except Exception as exc:
@@ -1091,22 +1106,12 @@ class ProxyController:
                     client_ip=client_ip,
                     replay_identity=replay_identity,
                 )
-            elif is_claude_model:
-                result, status_code, failure_info = self._claude_proxy_service.proxy_request(
-                    request_data,
-                    headers,
-                    on_complete=on_proxy_complete,
-                    forward_stream_usage=client_requested_usage_chunk,
-                    resolved_target_format=resolved_target_format,
-                    trace_id=trace_id,
-                    route_name=route_name,
-                    client_ip=client_ip,
-                )
             else:
                 result, status_code, failure_info = self._proxy_service.proxy_request(
                     provider,
                     request_data,
                     headers,
+                    replay_identity=replay_identity,
                     on_complete=on_proxy_complete,
                     forward_stream_usage=client_requested_usage_chunk,
                     resolved_target_format=resolved_target_format,
@@ -1227,20 +1232,18 @@ class ProxyController:
             if release_request is not None and not response_holds_slot:
                 release_request()
 
-    def _resolve_model_route(self, model_name: str) -> tuple[Any | None, bool, bool, bool]:
+    def _resolve_model_route(self, model_name: str) -> tuple[Any | None, bool, bool]:
         """按模型映射、Provider、OAuth 的优先级解析请求路由。"""
         if self._model_mapping_service is not None and self._model_mapping_service.has_mapping(model_name):
-            return None, False, False, True
+            return None, False, True
 
         provider = self._provider_manager.get_provider_for_model(model_name)
         if provider is not None:
-            return provider, False, False, False
+            return provider, False, False
 
         if self._codex_proxy_service is not None and self._codex_proxy_service.has_model(model_name):
-            return None, True, False, False
-        if self._claude_proxy_service is not None and self._claude_proxy_service.has_model(model_name):
-            return None, False, True, False
-        return None, False, False, False
+            return None, True, False
+        return None, False, False
 
     def list_models(self) -> ResponseReturnValue:
         try:
@@ -1269,12 +1272,6 @@ class ProxyController:
                     codex_image_model_names = set(self._codex_proxy_service.list_image_model_names())
                 except Exception as exc:
                     self._logger.warning("Codex model list skipped: error=%s", exc)
-            claude_model_names = set()
-            if self._claude_proxy_service is not None:
-                try:
-                    claude_model_names = set(self._claude_proxy_service.list_model_names())
-                except Exception as exc:
-                    self._logger.warning("Claude model list skipped: error=%s", exc)
             mapping_model_names = set()
             image_mapping_model_names = set()
             if self._model_mapping_service is not None:
@@ -1286,9 +1283,7 @@ class ProxyController:
                 except Exception as exc:
                     self._logger.warning("Model mapping list skipped: error=%s", exc)
             model_names = sorted(
-                set(provider_models).union(
-                    codex_model_names, codex_image_model_names, claude_model_names, mapping_model_names
-                )
+                set(provider_models).union(codex_model_names, codex_image_model_names, mapping_model_names)
             )
             if user is not None:
                 allowed_models = set(
@@ -1357,22 +1352,6 @@ class ProxyController:
                             ],
                             "capabilities": [
                                 "image_generation",
-                            ],
-                        }
-                    )
-                    continue
-                if model_key in claude_model_names:
-                    data.append(
-                        {
-                            "id": model_key,
-                            "object": "model",
-                            "owned_by": "anthropic",
-                            "provider_name": CLAUDE_PROVIDER_NAME,
-                            "source_format": "claude_chat",
-                            "target_formats": [
-                                "openai_chat",
-                                "openai_responses",
-                                "claude_chat",
                             ],
                         }
                     )
@@ -1723,6 +1702,7 @@ class ProxyController:
                 request_data,
                 request_headers,
                 force_safe_desensitization=force_safe_desensitization,
+                replay_identity=replay_identity,
                 **common_kwargs,
             )
         if self._codex_proxy_service is not None and self._codex_proxy_service.has_model(target_model_id):
@@ -1731,13 +1711,6 @@ class ProxyController:
                 request_headers,
                 force_safe_desensitization=force_safe_desensitization,
                 replay_identity=replay_identity,
-                **common_kwargs,
-            )
-        if self._claude_proxy_service is not None and self._claude_proxy_service.has_model(target_model_id):
-            return self._claude_proxy_service.proxy_request(
-                request_data,
-                request_headers,
-                force_safe_desensitization=force_safe_desensitization,
                 **common_kwargs,
             )
         failure = ProxyErrorInfo(

@@ -62,7 +62,6 @@ class AgentConfigService:
         api_key_service,
         model_mapping_service,
         codex_oauth_service,
-        claude_oauth_service,
         *,
         home: Path | None = None,
         agents_directory: Path | None = None,
@@ -72,7 +71,6 @@ class AgentConfigService:
         self.api_keys = api_key_service
         self.mapping = model_mapping_service
         self.codex_oauth = codex_oauth_service
-        self.claude_oauth = claude_oauth_service
         self.local = LocalConfigFiles(home)
         self.extensions = AgentExtensions(agents_directory) if agents_directory else AgentExtensions()
         for error in self.extensions.errors:
@@ -429,7 +427,6 @@ class AgentConfigService:
         models = list(self.providers.list_visible_model_names())
         if self.ctx.config_manager.is_oauth_enabled():
             models.extend(self.codex_oauth.list_model_names())
-            models.extend(self.claude_oauth.list_model_names())
         if self.ctx.config_manager.is_model_mapping_enabled():
             models.extend(self.mapping.list_mapping_ids())
         return sorted(set(models))

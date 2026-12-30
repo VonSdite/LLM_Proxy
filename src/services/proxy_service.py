@@ -38,6 +38,7 @@ from ..utils.proxy_warning import (
 )
 from ..utils.upstream_limits import retry_delay_seconds, sleep_before_retry
 from .outbound_privacy import OutboundPrivacyContext, OutboundPrivacyService
+from .privacy_span_cache import privacy_scope
 from .proxy_response_builder import ProxyResponseBuilder
 from .proxy_trace_logger import ProxyTraceLogger
 from .proxy_transport_gateway import ProxyTransportGateway
@@ -149,6 +150,7 @@ class ProxyService:
         client_ip: str | None = None,
         on_stream_failure: Callable[[dict[str, Any]], None] | None = None,
         force_safe_desensitization: bool = False,
+        replay_identity: str | None = None,
     ) -> tuple[Response | None, int, ProxyErrorInfo | None]:
         """代理请求到目标 provider，并处理重试、格式转换与 guard。"""
         target_url = provider.api
@@ -173,15 +175,34 @@ class ProxyService:
         translator = self._translator_registry.get(provider.source_format, downstream_target_format)
         upstream_request_data = self._build_upstream_request_data(request_data, upstream_model)
         privacy_context: OutboundPrivacyContext | None = None
+        initial_context = None
         if provider.safe_desensitization_enabled or force_safe_desensitization:
-            privacy_result = self._privacy.sanitize_request_body(upstream_request_data)
+            trace_id = None
+            caller = replay_identity or client_ip
+            scope = privacy_scope(
+                "provider",
+                caller or "",
+                provider.name,
+                target_url,
+                upstream_model,
+                provider.source_format,
+                downstream_target_format,
+            )
+            privacy_result = self._privacy.sanitize_request_body(
+                upstream_request_data, scope=scope, cache_enabled=bool(caller)
+            )
             upstream_request_data = privacy_result.body
-            privacy_context = privacy_result.context
-            if privacy_context.enabled:
+            initial_context = privacy_result.context
+            if initial_context.enabled or initial_context.cache_hits:
                 self._logger.info(
-                    "Outbound privacy desensitized request: provider=%s replacements=%s",
+                    "Outbound privacy scan: provider=%s replacements=%s occurrences=%s cache_hits=%s scanned_chars=%s wait_ms=%.1f scan_ms=%.1f",
                     provider.name,
-                    privacy_context.replacement_count,
+                    initial_context.replacement_count,
+                    initial_context.occurrences,
+                    initial_context.cache_hits,
+                    initial_context.scanned_chars,
+                    initial_context.wait_ms,
+                    initial_context.scan_ms,
                 )
         last_error: ProxyErrorInfo | None = None
         previous_status_code: int | None = None
@@ -192,7 +213,7 @@ class ProxyService:
             selected_auth: SelectedAuthEntry | None,
         ) -> tuple[dict[str, str], dict[str, Any], dict[str, Any], HookContext]:
             headers = self._filter_upstream_request_headers(request_headers)
-            if provider.safe_desensitization_enabled or force_safe_desensitization:
+            if initial_context is not None:
                 sanitized_headers = self._privacy.sanitize_request_headers(headers)
                 if len(sanitized_headers) != len(headers):
                     self._logger.debug(
@@ -201,13 +222,20 @@ class ProxyService:
                     )
                 headers = sanitized_headers
             headers["content-type"] = "application/json"
+            trusted_headers = {}
             if selected_auth is not None:
-                headers = merge_http_headers(headers, selected_auth.headers_mapping())
+                trusted_headers = selected_auth.headers_mapping()
+                headers = merge_http_headers(headers, trusted_headers)
             elif provider.api_key:
-                headers = merge_http_headers(
-                    headers,
-                    {"authorization": f"Bearer {provider.api_key}"},
-                )
+                trusted_headers = {"authorization": f"Bearer {provider.api_key}"}
+                headers = merge_http_headers(headers, trusted_headers)
+
+            def finalize_body(body):
+                nonlocal privacy_context
+                checked = self._privacy.sanitize_request_body(body, previous=initial_context)
+                privacy_context = checked.context
+                return checked.body
+
             built_request = build_upstream_request(
                 root_path=self._root_path,
                 logger=self._logger,
@@ -224,9 +252,15 @@ class ProxyService:
                 auth_group_name=(selected_auth.auth_group_name if selected_auth is not None else provider.auth_group),
                 auth_entry_id=(selected_auth.entry_id if selected_auth is not None else None),
                 force_upstream_stream=force_nonstream_response,
+                finalize_body=finalize_body if initial_context is not None else None,
             )
+            final_headers = built_request.headers
+            if initial_context is not None:
+                final_headers = merge_http_headers(
+                    self._privacy.sanitize_request_headers(final_headers), trusted_headers
+                )
             return (
-                built_request.headers,
+                final_headers,
                 built_request.original_body,
                 built_request.translated_body,
                 built_request.request_ctx,
@@ -367,6 +401,8 @@ class ProxyService:
                     if callable(close):
                         close()
                     message = f"Upstream returned redirect {opened.status_code}"
+                    if privacy_context is not None:
+                        location = ""
                     if location:
                         message = f"{message}: {location}"
                     last_error = ProxyErrorInfo(
@@ -407,6 +443,7 @@ class ProxyService:
                         client_ip=client_ip,
                         request_model=requested_model,
                         upstream_model=effective_upstream_model,
+                        privacy_context=privacy_context,
                     )
                     finalize_attempt(
                         status_code=opened.status_code,

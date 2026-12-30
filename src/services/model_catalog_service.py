@@ -25,13 +25,11 @@ class ModelCatalogService:
         ctx: AppContext,
         *,
         codex_oauth_service: ModelListProvider | None = None,
-        claude_oauth_service: ModelListProvider | None = None,
         model_mapping_service: ModelListProvider | None = None,
     ) -> None:
         self._logger = ctx.logger
         self._config_manager = getattr(ctx, "config_manager", None)
         self._codex_oauth_service = codex_oauth_service
-        self._claude_oauth_service = claude_oauth_service
         self._model_mapping_service = model_mapping_service
 
     def list_permission_model_names(self) -> tuple[str, ...]:
@@ -43,7 +41,6 @@ class ModelCatalogService:
                         *self._list_provider_model_names(),
                         *self._list_oauth_model_names("Codex", self._codex_oauth_service),
                         *self._list_oauth_image_model_names("Codex", self._codex_oauth_service),
-                        *self._list_oauth_model_names("Claude", self._claude_oauth_service),
                         *self._list_oauth_model_names("Model mapping", self._model_mapping_service),
                     ]
                 )

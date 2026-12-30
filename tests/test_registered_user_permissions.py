@@ -17,7 +17,6 @@ from src.repositories import ApiKeyRepository, UserRepository
 from src.services import ApiKeyService, UserService
 from src.utils.database import create_connection_factory
 from tests.test_proxy_error_handling import (
-    FakeClaudeProxyService,
     FakeCodexProxyService,
     FakeLogger,
     FakeLogService,
@@ -27,12 +26,12 @@ from tests.test_proxy_error_handling import (
 
 
 class RegisteredUserPermissionTests(unittest.TestCase):
-    MODEL_IDS = ("demo/m1", "demo/m2", "gpt-5", "claude-sonnet-4-5", "gpt-image-2")
+    MODEL_IDS = ("demo/m1", "demo/m2", "gpt-5", "gpt-image-2")
     REQUESTS = (
         ("/v1/chat/completions", "demo/m1"),
         ("/v1/responses", "gpt-5"),
         ("/v1/responses/compact", "gpt-5"),
-        ("/v1/messages", "claude-sonnet-4-5"),
+        ("/v1/messages", "demo/m2"),
         ("/v1/images/generations", "gpt-image-2"),
         ("/v1/images/edits", "gpt-image-2"),
     )
@@ -69,7 +68,6 @@ class RegisteredUserPermissionTests(unittest.TestCase):
             FakeLogService(),
             FakeProviderManager(LLMProvider(name="demo", api="https://example.test/v1", model_list=("m1", "m2"))),
             codex_proxy_service=self.codex,
-            claude_proxy_service=FakeClaudeProxyService(proxy_result=result),
             api_key_service=self.keys,
         )
         self.client = app.test_client()

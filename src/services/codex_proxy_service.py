@@ -11,7 +11,7 @@ import math
 import time
 from collections.abc import Callable, Iterator
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import requests
 from flask import Response
@@ -53,6 +53,8 @@ from .codex_oauth_service import (
 from .codex_reasoning_cache import CodexReasoningCache
 from .openai_model_pricing import estimate_openai_request_cost_usd
 from .outbound_privacy import OutboundPrivacyContext, OutboundPrivacyService
+from .privacy_response import restore_display
+from .privacy_span_cache import privacy_scope
 from .proxy_response_builder import ProxyResponseBuilder, StreamPrivacyRestorer
 from .proxy_service import ProxyErrorInfo
 from .upstream_observation import iter_upstream_events, observe_response
@@ -99,26 +101,23 @@ class CodexProxyService:
         upstream_body: dict[str, Any],
         *,
         model_name: str,
+        scope: bytes = b"",
+        cache_enabled: bool = False,
     ) -> tuple[dict[str, Any], OutboundPrivacyContext | None]:
-        protected_body = copy.deepcopy(upstream_body)
-        opaque_items: dict[int, dict[str, Any]] = {}
-        for index, item in enumerate(protected_body.get("input") or []):
-            if isinstance(item, dict) and item.get("encrypted_content"):
-                opaque_items[index] = {key: item[key] for key in ("encrypted_content", "id") if key in item}
-                for key in opaque_items[index]:
-                    item[key] = ""
-        privacy_result = self._privacy.sanitize_request_body(protected_body)
-        for index, fields in opaque_items.items():
-            privacy_result.body["input"][index].update(fields)
+        privacy_result = self._privacy.sanitize_request_body(upstream_body, scope=scope, cache_enabled=cache_enabled)
         context = privacy_result.context
-        if context.enabled:
+        if context.enabled or context.cache_hits:
             self._logger.info(
-                "Outbound privacy desensitized request: provider=codex model=%s replacements=%s",
+                "Outbound privacy scan: provider=codex model=%s replacements=%s occurrences=%s cache_hits=%s scanned_chars=%s wait_ms=%.1f scan_ms=%.1f",
                 model_name,
                 context.replacement_count,
+                context.occurrences,
+                context.cache_hits,
+                context.scanned_chars,
+                context.wait_ms,
+                context.scan_ms,
             )
-            return privacy_result.body, context
-        return upstream_body, None
+        return privacy_result.body, context
 
     def _is_oauth_enabled(self) -> bool:
         """逐次读取总开关，已在途的请求继续完成。"""
@@ -172,10 +171,10 @@ class CodexProxyService:
                 ),
             )
         del trace_id
-        request_headers = self._prepare_codex_session_headers(request_data, request_headers)
         model_name = str(request_data.get("model") or "").strip()
         target_format = str(resolved_target_format or "").strip().lower()
         desensitize = self._is_safe_desensitization_enabled(force=force_safe_desensitization)
+        request_headers = self._prepare_codex_session_headers(request_data, request_headers)
         if route_name == "responses_compact" and (target_format != "openai_responses" or request_data.get("stream")):
             failure = ProxyErrorInfo(
                 message="Compaction requires a nonstream Responses request",
@@ -375,7 +374,7 @@ class CodexProxyService:
                 ),
             )
 
-        request_headers = dict(request_headers)
+        request_headers = {} if desensitize else dict(request_headers)
         if not self._get_header(request_headers, "X-Codex-Image-Turn-Id"):
             request_headers["X-Codex-Image-Turn-Id"] = str(uuid4())
         candidates = self._codex_oauth_service.iter_image_auth_candidates()
@@ -512,9 +511,36 @@ class CodexProxyService:
         compatibility = CodexRequestCompatibility()
         compatibility.prepare(upstream_body, target_format)
         privacy_context: OutboundPrivacyContext | None = None
-        if desensitize:
-            upstream_body, privacy_context = self._sanitize_upstream_body(upstream_body, model_name=model_name)
         caller = replay_identity or client_ip or request_headers["Session-Id"]
+        header_source = request_headers
+        if desensitize:
+            # 在补写缓存键之前统一生成会话假名，原始客户头和回放身份不进入出站请求。
+            session_scope = privacy_scope(
+                "codex-session",
+                replay_identity or client_ip or "",
+                candidate.name,
+                candidate.account_id,
+                request_headers["Session-Id"],
+            )
+            session_id = str(UUID(bytes=session_scope[:16], version=4))
+            header_source = {"Session-Id": session_id}
+            if responses_lite:
+                header_source[CODEX_RESPONSES_LITE_HEADER] = "true"
+            # 仅在最终组装时写回会话假名，重试沿用未派生的源标识。
+            upstream_body.pop("prompt_cache_key", None)
+            upstream_body, privacy_context = self._sanitize_upstream_body(
+                upstream_body,
+                model_name=model_name,
+                scope=privacy_scope(
+                    "codex",
+                    replay_identity or client_ip or "",
+                    candidate.name,
+                    candidate.account_id,
+                    model_name,
+                    target_format,
+                ),
+                cache_enabled=bool(replay_identity or client_ip),
+            )
         scope = hashlib.sha256(
             json.dumps([caller, model_name, candidate.name, candidate.account_id, target_format, desensitize]).encode(
                 "utf-8"
@@ -530,7 +556,7 @@ class CodexProxyService:
             self._reasoning_cache.restore(scope, upstream_body)
         translator = CodexResponseAdapter(translator, compatibility, self._reasoning_cache, scope, upstream_body)
         upstream_headers = self._build_codex_headers(
-            request_headers,
+            header_source,
             candidate,
             stream=not compact,
             upstream_body=upstream_body,
@@ -583,7 +609,7 @@ class CodexProxyService:
             )
 
         if 300 <= upstream_response.status_code < 400:
-            location = str(upstream_response.headers.get("Location") or "").strip()
+            location = "" if desensitize else str(upstream_response.headers.get("Location") or "").strip()
             upstream_response.close()
             message = f"Codex upstream returned redirect {upstream_response.status_code}"
             if location:
@@ -610,6 +636,14 @@ class CodexProxyService:
                 body,
                 fallback=f"Codex upstream returned {upstream_response.status_code}",
             )
+            # 仅内部重试分类读取原始错误，日志、账号状态和下游不保存上游回显。
+            auth_error = self._is_authentication_error_response(
+                upstream_response.status_code, error_type, error_message
+            )
+            reasoning_error = self._is_invalid_reasoning_error(error_type, error_message)
+            if desensitize:
+                error_message = f"Codex upstream returned HTTP {upstream_response.status_code}"
+                error_type = "upstream_error"
             self._log_codex_upstream_error(
                 response=upstream_response,
                 error_message=error_message,
@@ -627,7 +661,7 @@ class CodexProxyService:
                     isinstance(item, dict) and item.get("type") == "reasoning"
                     for item in upstream_body.get("input") or []
                 )
-                and self._is_invalid_reasoning_error(error_type, error_message)
+                and reasoning_error
             ):
                 self._reasoning_cache.clear(scope)
                 return self._proxy_with_candidate(
@@ -646,11 +680,7 @@ class CodexProxyService:
                     replay_identity=replay_identity,
                     omit_reasoning_history=True,
                 )
-            if (
-                allow_auth_refresh_retry
-                and str(candidate.payload.get("refresh_token") or "").strip()
-                and self._is_authentication_error_response(upstream_response.status_code, error_type, error_message)
-            ):
+            if allow_auth_refresh_retry and str(candidate.payload.get("refresh_token") or "").strip() and auth_error:
                 refreshed_candidate, refresh_failure = self._refresh_candidate_after_auth_error(
                     candidate,
                     model_name=model_name,
@@ -855,7 +885,7 @@ class CodexProxyService:
                 return None, failure.status_code, failure
             restored = compatibility.restore_payload(payload)
             if privacy_context is not None:
-                restored = privacy_context.restore_payload(restored)
+                restored = restore_display(restored, privacy_context)
             meta = ProxyResponseBuilder._create_empty_meta()
             ProxyResponseBuilder._update_meta_from_payload(meta, payload, source_format="openai_responses")
             if on_complete is not None:
@@ -906,7 +936,14 @@ class CodexProxyService:
         upstream_body = request_data
         privacy_context: OutboundPrivacyContext | None = None
         if desensitize:
-            upstream_body, privacy_context = self._sanitize_upstream_body(upstream_body, model_name=image_model)
+            upstream_body, privacy_context = self._sanitize_upstream_body(
+                upstream_body,
+                model_name=image_model,
+                scope=privacy_scope(
+                    "codex-image", client_ip or "", candidate.name, candidate.account_id, image_model, action
+                ),
+                cache_enabled=False,
+            )
         upstream_headers = self._build_image_headers(request_headers, candidate)
         request_options = self._build_request_options()
 
@@ -954,7 +991,7 @@ class CodexProxyService:
             )
 
         if 300 <= upstream_response.status_code < 400:
-            location = str(upstream_response.headers.get("Location") or "").strip()
+            location = "" if desensitize else str(upstream_response.headers.get("Location") or "").strip()
             upstream_response.close()
             message = f"Codex upstream returned redirect {upstream_response.status_code}"
             if location:
@@ -981,6 +1018,13 @@ class CodexProxyService:
                 body,
                 fallback=f"Codex upstream returned {upstream_response.status_code}",
             )
+            # 仅内部重试分类读取原始错误，日志、账号状态和下游不保存上游回显。
+            auth_error = self._is_authentication_error_response(
+                upstream_response.status_code, error_type, error_message
+            )
+            if desensitize:
+                error_message = f"Codex upstream returned HTTP {upstream_response.status_code}"
+                error_type = "upstream_error"
             self._log_codex_upstream_error(
                 response=upstream_response,
                 error_message=error_message,
@@ -991,11 +1035,7 @@ class CodexProxyService:
                 model_name=image_model,
                 target_format="openai_images",
             )
-            if (
-                allow_auth_refresh_retry
-                and str(candidate.payload.get("refresh_token") or "").strip()
-                and self._is_authentication_error_response(upstream_response.status_code, error_type, error_message)
-            ):
+            if allow_auth_refresh_retry and str(candidate.payload.get("refresh_token") or "").strip() and auth_error:
                 refreshed_candidate, refresh_failure = self._refresh_candidate_after_auth_error(
                     candidate,
                     model_name=image_model,
@@ -1786,7 +1826,7 @@ class CodexProxyService:
                 payload_for_translation,
             )
             if privacy_context is not None:
-                translated_payload = privacy_context.restore_payload(translated_payload)
+                translated_payload = restore_display(translated_payload, privacy_context)
             meta = ProxyResponseBuilder._create_empty_meta()
             ProxyResponseBuilder._update_meta_from_payload(
                 meta,
@@ -1859,7 +1899,7 @@ class CodexProxyService:
             response.close()
 
         if privacy_context is not None:
-            payload = privacy_context.restore_payload(payload)
+            payload = restore_display(payload, privacy_context)
         headers = {}
         correlation = self._get_header(response.headers, "X-Codex-Imagegen-Request-Id")
         if correlation:

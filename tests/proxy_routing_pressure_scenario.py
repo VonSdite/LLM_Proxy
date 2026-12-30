@@ -23,7 +23,7 @@ def main():
     project = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(project))
     from src.application.application import Application
-    from src.services import claude_proxy_service, codex_oauth_service, codex_proxy_service, outbound_privacy
+    from src.services import codex_oauth_service, codex_proxy_service, outbound_privacy
     from src.services.outbound_privacy import PLACEHOLDER_RE
 
     hold = Event()
@@ -167,7 +167,6 @@ def main():
         endpoint = f"http://127.0.0.1:{server.server_port}"
         codex_oauth_service.CODEX_USAGE_URL = endpoint + "/usage"
         codex_proxy_service.CODEX_BACKEND_RESPONSES_URL = endpoint + "/responses"
-        claude_proxy_service.CLAUDE_MESSAGES_URL = endpoint + "/claude"
         config = {
             "oauth": {"enabled": True, "proxy_mode": "direct"},
             "logging": {"path": str(root / "logs"), "level": "ERROR"},
@@ -185,36 +184,43 @@ def main():
                     "api": endpoint + "/provider",
                     "max_retries": 1,
                     "proxy_mode": "direct",
-                }
+                },
+                {
+                    "name": "messages",
+                    "model_list": ["test-claude"],
+                    "source_format": "claude_chat",
+                    "target_formats": ["claude_chat"],
+                    "api": endpoint + "/claude",
+                    "max_retries": 1,
+                    "proxy_mode": "direct",
+                },
             ],
         }
         config_file = root / "config.yaml"
         config_file.write_text(yaml.safe_dump(config), encoding="utf-8", newline="\n")
-        for kind in ("codex", "claude"):
-            folder = root / "data" / "oauth" / kind
-            folder.mkdir(parents=True)
-            for i in range(2):
-                token = f"synthetic-{kind}-{i}"
-                (folder / f"{kind}-{i}.json").write_text(
-                    json.dumps(
-                        {
-                            "access_token": token,
-                            "account_id": token,
-                            "plan_type": "plus",
-                            "expired": "2999-01-01T00:00:00Z",
-                        }
-                    ),
-                    encoding="utf-8",
-                    newline="\n",
-                )
+        folder = root / "data" / "oauth" / "codex"
+        folder.mkdir(parents=True)
+        for i in range(2):
+            token = f"synthetic-codex-{i}"
+            (folder / f"codex-{i}.json").write_text(
+                json.dumps(
+                    {
+                        "access_token": token,
+                        "account_id": token,
+                        "plan_type": "plus",
+                        "expired": "2999-01-01T00:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
         app = Isolated(config_file)
         mapping = app._model_mapping_service
         auth = app._codex_oauth_service
         auth.add_model("test-codex")
-        mapping._claude_oauth_service.add_model("test-claude")
         for key, targets in {
             "via_codex": ["test-codex", "plain/model"],
-            "via_claude": ["test-claude", "plain/model"],
+            "via_claude": ["messages/test-claude", "plain/model"],
             "via_plain": ["plain/model", "test-codex"],
             "fallback": ["plain/model", "test-codex"],
         }.items():
@@ -277,7 +283,7 @@ def main():
             assert not errors, errors
             idle()
             # 快照保留正常成功、故障切换后的目标和账号状态。后面的本地限制不应修改它们。
-            snapshots = [service._load_auth_file_state() for service in (auth, mapping._claude_oauth_service)]
+            before = auth._load_auth_file_state()
             print("Mixed routing, overload, failover and redaction passed", flush=True)
 
             for i, route in enumerate(routes):
@@ -321,10 +327,9 @@ def main():
                         "SELECT request_model, target_model_id, outcome, http_status, error_type, auth_file_name FROM request_logs ORDER BY id"
                     )
                 ]
-            for before, service in zip(snapshots, (auth, mapping._claude_oauth_service), strict=True):
-                after = service._load_auth_file_state()
-                for key, state in before["files"].items():
-                    assert state.get("usage_status") == after["files"][key].get("usage_status")
+            after = auth._load_auth_file_state()
+            for key, state in before["files"].items():
+                assert state.get("usage_status") == after["files"][key].get("usage_status")
             assert Counter(r[2:5] for r in rows) == {
                 ("success", 200, None): 8,
                 ("cancelled", 200, None): 3,

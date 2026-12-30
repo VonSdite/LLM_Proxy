@@ -42,8 +42,6 @@ from ..services import (
     ApiKeyService,
     AuthenticationService,
     AuthGroupService,
-    ClaudeOAuthService,
-    ClaudeProxyService,
     CodexOAuthService,
     CodexProxyService,
     LLMRecordingService,
@@ -303,21 +301,18 @@ class Application:
         auth_service = AuthenticationService(self._ctx)
         self._ui_controller = UiController(self._ctx, auth_service)
         codex_oauth_service = CodexOAuthService(self._ctx, self._log_repository)
-        claude_oauth_service = ClaudeOAuthService(self._ctx)
         self._codex_oauth_service = codex_oauth_service
         model_mapping_service = ModelMappingService(
             self._ctx,
             self._model_mapping_repository,
             provider_manager=self._provider_manager,
             codex_oauth_service=codex_oauth_service,
-            claude_oauth_service=claude_oauth_service,
         )
         self._model_mapping_service = model_mapping_service
         codex_oauth_service.set_quota_recovered_callback(model_mapping_service.restore_codex_quota_targets)
         model_catalog_service = ModelCatalogService(
             self._ctx,
             codex_oauth_service=codex_oauth_service,
-            claude_oauth_service=claude_oauth_service,
             model_mapping_service=model_mapping_service,
         )
         user_service = UserService(
@@ -349,7 +344,6 @@ class Application:
         )
         model_discovery_service = ModelDiscoveryService(self._ctx, self._provider_runtime_factory)
         codex_proxy_service = CodexProxyService(self._ctx, codex_oauth_service)
-        claude_proxy_service = ClaudeProxyService(self._ctx, claude_oauth_service)
         self._llm_recording_service = LLMRecordingService(
             self._config_manager,
             self._root_path,
@@ -371,7 +365,6 @@ class Application:
             api_key_service,
             model_mapping_service,
             codex_oauth_service,
-            claude_oauth_service,
         )
         self._agent_config_controller = AgentConfigController(self._ctx, self._agent_config_service, auth_service)
         self._provider_controller = ProviderController(
@@ -386,7 +379,6 @@ class Application:
         self._oauth_controller = OAuthController(
             self._ctx,
             codex_oauth_service,
-            claude_oauth_service,
             auth_service,
         )
         self._model_mapping_controller = ModelMappingController(
@@ -402,7 +394,6 @@ class Application:
             log_service,
             self._provider_manager,
             codex_proxy_service=codex_proxy_service,
-            claude_proxy_service=claude_proxy_service,
             api_key_service=api_key_service,
             model_mapping_service=model_mapping_service,
             llm_recording_service=self._llm_recording_service,

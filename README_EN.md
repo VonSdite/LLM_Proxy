@@ -22,7 +22,7 @@
 <a href="https://github.com/VonSdite/LLM_Proxy/network/members">
   <img alt="GitHub Forks" src="https://img.shields.io/github/forks/VonSdite/LLM_Proxy?style=flat-square&logo=github">
 </a>
-<img alt="Version" src="https://img.shields.io/badge/version-3.1.2-2f80ed?style=flat-square">
+<img alt="Version" src="https://img.shields.io/badge/version-3.1.3-2f80ed?style=flat-square">
 <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white">
 <img alt="Vue 3" src="https://img.shields.io/badge/Vue-3-42b883?style=flat-square&logo=vuedotjs&logoColor=white">
 
@@ -180,7 +180,7 @@ Before publishing, run `npm --prefix frontend run build` and commit the complete
 - The service listens on `127.0.0.1` by default. For LAN or public deployments, configure a strong admin password, downstream API keys, and appropriate network access controls.
 - `config.yaml`, OAuth credentials, the SQLite database, trace logs, and LLM records can contain sensitive data. Restrict file access and keep them out of version control.
 - Use `verify_ssl: true` for public HTTPS upstreams.
-- Sensitive-data redaction uses rule-based pseudonymization. Review its coverage and limitations in the [full user guide](docs/user-guide.md#7-安全脱敏).
+- Redaction uses local rules and an incremental cache. The proxy restores ordinary reply text and leaves tool arguments and errors masked. See the [full user guide](docs/user-guide.md#7-安全脱敏).
 - Access upstream accounts and APIs only with authorization and in accordance with their service terms.
 
 ## 🤝 Contributing

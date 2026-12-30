@@ -15,7 +15,6 @@ from src.application.app_context import AppContext
 from src.config.config_manager import ConfigManager
 from src.presentation.web_controller import WebController
 from src.services.authentication_service import AuthenticationService
-from src.services.claude_proxy_service import ClaudeProxyService
 from src.services.codex_proxy_service import CodexProxyService
 from src.services.settings_service import SettingsService
 
@@ -176,19 +175,17 @@ class SettingsServiceTests(unittest.TestCase):
         catalog.has_model.return_value = True
         catalog.has_image_model.return_value = True
         codex = CodexProxyService(self.ctx, catalog)
-        claude = ClaudeProxyService(self.ctx, catalog)
         for enabled in (False, True, False):
             with self.subTest(enabled=enabled):
                 self.service.update_oauth_settings(
                     {"oauth": {"enabled": enabled, "proxy_mode": "direct", "proxy": "", "verify_ssl": False}}
                 )
-                for proxy in (codex, claude):
-                    self.assertEqual(proxy.has_model("text-model"), enabled)
-                    self.assertEqual(proxy.list_model_names(), ("text-model",) if enabled else ())
-                    if not enabled:
-                        _, status, failure = proxy.proxy_request({"model": "text-model"}, {})
-                        self.assertEqual(status, 503)
-                        self.assertEqual(failure.error_code, "oauth_disabled")
+                self.assertEqual(codex.has_model("text-model"), enabled)
+                self.assertEqual(codex.list_model_names(), ("text-model",) if enabled else ())
+                if not enabled:
+                    _, status, failure = codex.proxy_request({"model": "text-model"}, {})
+                    self.assertEqual(status, 503)
+                    self.assertEqual(failure.error_code, "oauth_disabled")
                 self.assertEqual(codex.has_image_model("image-model"), enabled)
                 self.assertEqual(codex.list_image_model_names(), ("image-model",) if enabled else ())
                 if not enabled:
