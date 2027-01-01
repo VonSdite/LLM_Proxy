@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { authGroupsApi, providersApi, type AuthEntry, type ModelTestResult } from '@/api/providers'
+import { oauthApi } from '@/api/oauth'
 import { errorMessage, isAbort } from '@/api/client'
-import { UiButton, UiSelect, UiAlert } from '@/components/ui'
-const props = defineProps<{ model: string; disabled?: boolean }>()
+import { UiButton, UiSelect } from '@/components/ui'
+const props = defineProps<{ model: string; disabled?: boolean; desensitize?: boolean }>()
 const emit = defineEmits<{
   loading: [value: boolean]
   result: [value: ModelTestResult | undefined]
@@ -14,14 +15,12 @@ const busy = ref(false)
 watch(busy, (value) => emit('loading', value), { flush: 'sync' })
 const result = ref<ModelTestResult>()
 watch(result, (value) => emit('result', value), { flush: 'sync' })
-const unsupported = ref('')
 let controller: AbortController | undefined
 let groupName = ''
 function cancel() {
   controller?.abort()
   busy.value = false
   result.value = undefined
-  unsupported.value = ''
 }
 watch(
   () => props.model,
@@ -41,15 +40,15 @@ async function test() {
   const model = props.model
   busy.value = true
   result.value = undefined
-  unsupported.value = ''
   try {
-    const providers = await providersApi.list(current.signal)
+    const providers = model.includes('/') ? await providersApi.list(current.signal) : []
     if (current.signal.aborted) return
     const provider = providers.find((item) =>
       item.model_list.some((value) => `${item.name}/${value}` === model),
     )
     if (!provider) {
-      unsupported.value = '性能测试支持 Provider 目标；OAuth 目标可通过对应模型接口验证。'
+      const tested = await oauthApi.testModel(model, !!props.desensitize, current.signal)
+      if (!current.signal.aborted && props.model === model) result.value = tested
       return
     }
     if (provider.auth_group) {
@@ -102,7 +101,6 @@ defineExpose({ test, cancel })
       />
     </div>
     <UiButton size="sm" :loading="busy" :disabled="disabled || !model" @click="test">测试</UiButton>
-    <UiAlert v-if="unsupported" variant="info">{{ unsupported }}</UiAlert>
   </div>
 </template>
 <style scoped>

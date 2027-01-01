@@ -2,6 +2,7 @@ import base64
 import json
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -4511,7 +4512,7 @@ class ProxyServicePipelineTests(unittest.TestCase):
         self.assertNotIn(PLACEHOLDER_PREFIX, response_body)
         self.assertNotIn("__LLM_PROXY", response_body)
 
-    def test_safe_desensitization_strips_client_credential_headers(self) -> None:
+    def test_safe_desensitization_preserves_client_headers(self) -> None:
         app, service = self._build_service()
         provider = LLMProvider(
             name="demo",
@@ -4549,29 +4550,26 @@ class ProxyServicePipelineTests(unittest.TestCase):
 
         service._open_upstream_response = stub_open_upstream_response  # type: ignore[method-assign]
 
-        with app.test_request_context("/v1/chat/completions"):
-            response, status_code, failure_info = service.proxy_request(
-                provider,
-                {
-                    "model": "demo/gpt-4.1",
-                    "messages": [{"role": "user", "content": "hello"}],
-                    "stream": False,
-                },
-                {
-                    "Cookie": "sessionid=client-secret-123",
-                    "x-api-key": "sk-client-key-1234567890",
-                    "User-Agent": "demo-client/1.0",
-                },
-            )
-            self._collect_response_body(response)
-
-        upstream_headers = {key.lower(): value for key, value in captured["headers"].items()}
-        self.assertIsNone(failure_info)
-        self.assertEqual(200, status_code)
-        self.assertNotIn("cookie", upstream_headers)
-        self.assertNotIn("x-api-key", upstream_headers)
-        self.assertEqual("demo-client/1.0", upstream_headers["user-agent"])
-        self.assertEqual("application/json", upstream_headers["content-type"])
+        client_headers = {
+            "Cookie": "sessionid=client-secret-123",
+            "x-api-key": "sk-client-key-1234567890",
+            "X-Auth-Token": "client-token",
+            "X-Tenant-ID": "tenant-1",
+            "User-Agent": "demo-client/1.0 (demo@example.com)",
+            "OpenAI-Beta": "a" * 513,
+        }
+        for enabled, forced in ((False, False), (True, False), (False, True)):
+            with self.subTest(enabled=enabled, forced=forced), app.test_request_context("/v1/chat/completions"):
+                response, status_code, failure_info = service.proxy_request(
+                    replace(provider, safe_desensitization_enabled=enabled),
+                    {"model": "demo/gpt-4.1", "messages": [{"role": "user", "content": "hello"}]},
+                    {**client_headers, "Authorization": "Bearer downstream"},
+                    force_safe_desensitization=forced,
+                )
+                self._collect_response_body(response)
+                self.assertIsNone(failure_info)
+                self.assertEqual(200, status_code)
+                self.assertEqual({**client_headers, "content-type": "application/json"}, captured["headers"])
 
     def test_safe_desensitization_force_overrides_provider_flag(self) -> None:
         app, service = self._build_service()

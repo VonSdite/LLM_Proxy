@@ -174,7 +174,12 @@ class CodexProxyService:
         model_name = str(request_data.get("model") or "").strip()
         target_format = str(resolved_target_format or "").strip().lower()
         desensitize = self._is_safe_desensitization_enabled(force=force_safe_desensitization)
-        request_headers = self._prepare_codex_session_headers(request_data, request_headers)
+        metadata_session = self._metadata_session_id(request_data)
+        if desensitize and metadata_session:
+            # 正文中的会话字段可能被协议适配提取，先保护该字段，客户端传入的头沿用正常优先级。
+            scope = privacy_scope("codex-metadata-session", replay_identity or client_ip or "", metadata_session)
+            metadata_session = str(UUID(bytes=scope[:16], version=4))
+        request_headers = self._prepare_codex_session_headers(request_data, request_headers, metadata_session)
         if route_name == "responses_compact" and (target_format != "openai_responses" or request_data.get("stream")):
             failure = ProxyErrorInfo(
                 message="Compaction requires a nonstream Responses request",
@@ -374,7 +379,7 @@ class CodexProxyService:
                 ),
             )
 
-        request_headers = {} if desensitize else dict(request_headers)
+        request_headers = dict(request_headers)
         if not self._get_header(request_headers, "X-Codex-Image-Turn-Id"):
             request_headers["X-Codex-Image-Turn-Id"] = str(uuid4())
         candidates = self._codex_oauth_service.iter_image_auth_candidates()
@@ -512,22 +517,9 @@ class CodexProxyService:
         compatibility.prepare(upstream_body, target_format)
         privacy_context: OutboundPrivacyContext | None = None
         caller = replay_identity or client_ip or request_headers["Session-Id"]
-        header_source = request_headers
         if desensitize:
-            # 在补写缓存键之前统一生成会话假名，原始客户头和回放身份不进入出站请求。
-            session_scope = privacy_scope(
-                "codex-session",
-                replay_identity or client_ip or "",
-                candidate.name,
-                candidate.account_id,
-                request_headers["Session-Id"],
-            )
-            session_id = str(UUID(bytes=session_scope[:16], version=4))
-            header_source = {"Session-Id": session_id}
-            if responses_lite:
-                header_source[CODEX_RESPONSES_LITE_HEADER] = "true"
-            # 仅在最终组装时写回会话假名，重试沿用未派生的源标识。
-            upstream_body.pop("prompt_cache_key", None)
+            if isinstance(request_data.get("prompt_cache_key"), str) and request_data["prompt_cache_key"].strip():
+                upstream_body["prompt_cache_key"] = request_data["prompt_cache_key"]
             upstream_body, privacy_context = self._sanitize_upstream_body(
                 upstream_body,
                 model_name=model_name,
@@ -556,7 +548,7 @@ class CodexProxyService:
             self._reasoning_cache.restore(scope, upstream_body)
         translator = CodexResponseAdapter(translator, compatibility, self._reasoning_cache, scope, upstream_body)
         upstream_headers = self._build_codex_headers(
-            header_source,
+            request_headers,
             candidate,
             stream=not compact,
             upstream_body=upstream_body,
@@ -1370,13 +1362,9 @@ class CodexProxyService:
             headers["X-Codex-Turn-Metadata"] = metadata
         return headers
 
-    @classmethod
-    def _prepare_codex_session_headers(
-        cls, request_data: dict[str, Any], request_headers: dict[str, str]
-    ) -> dict[str, str]:
-        """在同一次请求的账号切换和认证重试之间保持会话标识。"""
-        headers = dict(request_headers or {})
-        cache_key = request_data.get("prompt_cache_key")
+    @staticmethod
+    def _metadata_session_id(request_data: dict[str, Any]) -> str:
+        """提取请求正文提供的备用会话标识。"""
         metadata = request_data.get("metadata")
         metadata = metadata if isinstance(metadata, dict) else {}
         metadata_session = metadata.get("session_id")
@@ -1388,12 +1376,21 @@ class CodexProxyService:
             except ValueError:
                 if "_session_" in user_id:
                     metadata_session = user_id.rsplit("_session_", 1)[1]
+        return metadata_session.strip() if isinstance(metadata_session, str) else ""
+
+    @classmethod
+    def _prepare_codex_session_headers(
+        cls, request_data: dict[str, Any], request_headers: dict[str, str], metadata_session: str = ""
+    ) -> dict[str, str]:
+        """在同一次请求的账号切换和认证重试之间保持会话标识。"""
+        headers = dict(request_headers or {})
+        cache_key = request_data.get("prompt_cache_key")
         session_id = (
             (cache_key.strip() if isinstance(cache_key, str) else "")
             or cls._get_header(headers, "Session-Id")
             or cls._get_header(headers, "Session_id")
             or cls._get_header(headers, "Thread-Id")
-            or (metadata_session.strip() if isinstance(metadata_session, str) else "")
+            or metadata_session
             or str(uuid4())
         )
         headers["Session-Id"] = session_id

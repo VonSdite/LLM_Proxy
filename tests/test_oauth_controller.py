@@ -3,7 +3,9 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import Mock, patch
 
 from flask import Flask
 
@@ -11,7 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.application.app_context import AppContext
 from src.presentation.oauth_controller import OAuthController
+from src.services.codex_model_test_service import CodexModelTestService
 from src.services.codex_oauth_service import CodexOAuthAuthenticationError
+
+import test_codex_proxy_service as codex
 
 
 class FakeLogger:
@@ -83,6 +88,93 @@ class FakeOAuthService:
         }
 
 
+class CodexModelTestRouteTests(unittest.TestCase):
+    def setUp(self):
+        tmp = Path(__file__).resolve().parents[1] / "tmp"
+        tmp.mkdir(exist_ok=True)
+        temp = TemporaryDirectory(dir=tmp)
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        codex.write_auth_file(root, "codex-test.json", "example-token", mtime=2000)
+        config = codex.FakeConfigManager()
+        config.is_real_client_ip_enabled = lambda: False
+        config.get_real_client_ip_header = lambda: "X-Real-IP"
+        ctx = codex.build_context(root, config)
+        oauth = codex.CodexOAuthService(ctx)
+        oauth.add_model("org/text")
+        oauth.add_image_model("org/image")
+        self.log = Mock()
+        self.proxy = codex.CodexProxyService(ctx, oauth)
+        OAuthController(ctx, oauth, FakeAuthService(), CodexModelTestService(oauth, self.proxy, self.log))
+        self.client = ctx.flask_app.test_client()
+        self.path = "/api/oauth/codex/test-model"
+
+    def test_text_metrics_and_identity(self):
+        upstream = codex.FakeHTTPResponse(
+            status_code=200,
+            chunks=[
+                b'data: {"type":"response.created","response":{"id":"r1","model":"real"}}\n\n',
+                b'data: {"type":"response.output_text.delta","item_id":"m1","output_index":0,"delta":"ok"}\n\n',
+                b'data: {"type":"response.completed","response":{"id":"r1","model":"real","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}\n\n',
+            ],
+        )
+        with patch("src.services.codex_proxy_service.requests.post", return_value=upstream) as post:
+            response = self.client.post(
+                self.path,
+                json={"model": "org/text", "safe_desensitization_enabled": True},
+                headers={"X-Auth-Token": "client-token"},
+            )
+        self.assertEqual(200, response.status_code)
+        result = response.get_json()
+        self.assertTrue(result["available"], result)
+        self.assertEqual("org/text", result["requested_model"])
+        self.assertEqual("real", result["response_model"])
+        self.assertIsNotNone(result["first_token_latency_ms"])
+        self.assertGreater(result["tps"], 0)
+        self.assertNotIn("auth_file_name", result)
+        self.assertNotIn("X-Auth-Token", post.call_args.kwargs["headers"])
+        self.assertEqual("org/text", post.call_args.kwargs["json"]["model"])
+        self.assertTrue(upstream.closed)
+        self.log.log_request.assert_called_once()
+        self.assertEqual("codex-test.json", self.log.log_request.call_args.kwargs["auth_file_name"])
+
+    def test_image_uses_generation_and_discards_data(self):
+        upstream = codex.FakeHTTPResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            body=b'{"model":"real-image","data":[{"b64_json":"aGVsbG8="}]}',
+        )
+        with patch("src.services.codex_proxy_service.requests.post", return_value=upstream) as post:
+            result = self.client.post(self.path, json={"model": "org/image"}).get_json()
+        self.assertTrue(result["available"], result)
+        self.assertIn("/images/generations", post.call_args.args[0])
+        self.assertEqual("low", post.call_args.kwargs["json"]["quality"])
+        self.assertEqual("real-image", result["response_model"])
+        self.assertIsNone(result["first_token_latency_ms"])
+        self.assertNotIn("data", result)
+        self.log.log_request.assert_called_once()
+
+    def test_empty_and_interrupted_streams_are_failures(self):
+        for chunk in [
+            b'data: {"type":"response.completed","response":{"id":"r1","model":"real"}}\n\n',
+            b'data: {"type":"response.output_text.delta","item_id":"m1","output_index":0,"delta":"partial"}\n\n',
+        ]:
+            upstream = codex.FakeHTTPResponse(status_code=200, chunks=[chunk])
+            with patch("src.services.codex_proxy_service.requests.post", return_value=upstream):
+                result = self.client.post(self.path, json={"model": "org/text"}).get_json()
+            self.assertFalse(result["available"], result)
+            self.assertTrue(result["error"])
+            self.assertTrue(upstream.closed)
+        self.log.log_request.assert_not_called()
+
+    def test_invalid_input_does_not_contact_upstream(self):
+        with patch("src.services.codex_proxy_service.requests.post") as post:
+            for payload in [{}, {"model": "missing"}, {"model": "org/text", "safe_desensitization_enabled": "false"}]:
+                self.assertEqual(400, self.client.post(self.path, json=payload).status_code)
+        post.assert_not_called()
+        self.log.log_request.assert_not_called()
+
+
 class OAuthControllerAuthFileEnabledRouteTests(unittest.TestCase):
     def setUp(self) -> None:
         app = Flask(__name__)
@@ -97,6 +189,7 @@ class OAuthControllerAuthFileEnabledRouteTests(unittest.TestCase):
             ctx,
             self.codex_service,  # type: ignore[arg-type]
             FakeAuthService(),  # type: ignore[arg-type]
+            Mock(spec=CodexModelTestService),
         )
         self.client = app.test_client()
 
@@ -105,6 +198,7 @@ class OAuthControllerAuthFileEnabledRouteTests(unittest.TestCase):
             rule.rule for rule in self.client.application.url_map.iter_rules() if rule.rule.startswith("/api/oauth/")
         ]
         self.assertIn("/api/oauth/codex/models", endpoints)
+        self.assertIn("/api/oauth/codex/test-model", endpoints)
         self.assertTrue(all(path.startswith("/api/oauth/codex/") for path in endpoints))
 
     def test_codex_enable_and_disable_routes_update_auth_file_state(self) -> None:

@@ -22,7 +22,7 @@
 <a href="https://github.com/VonSdite/LLM_Proxy/network/members">
   <img alt="GitHub Forks" src="https://img.shields.io/github/forks/VonSdite/LLM_Proxy?style=flat-square&logo=github">
 </a>
-<img alt="Version" src="https://img.shields.io/badge/version-3.1.3-2f80ed?style=flat-square">
+<img alt="Version" src="https://img.shields.io/badge/version-3.1.4-2f80ed?style=flat-square">
 <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white">
 <img alt="Vue 3" src="https://img.shields.io/badge/Vue-3-42b883?style=flat-square&logo=vuedotjs&logoColor=white">
 
@@ -39,7 +39,7 @@
 | Capability | Description |
 | --- | --- |
 | **🔀 Multi-protocol gateway** | Serve OpenAI Chat Completions, OpenAI Responses, Claude Messages, and image APIs from one service, with built-in request, response, and streaming event translation. |
-| **🧭 Flexible model routing** | Use `provider/model` routes, custom model mappings, prioritized or sticky multi-target failover, target cooldowns, and per-model visibility controls. |
+| **🧭 Flexible model routing** | Use `provider/model` routes, custom model mappings, prioritized or sticky multi-target failover, target cooldowns, and per-model visibility controls. Test Provider and Codex OAuth targets individually or in batches in the mapping editor. |
 | **🔑 Credential pools and OAuth** | Schedule multiple keys with concurrency and request quotas, 429 cooldowns, and Auth Groups. Codex OAuth supports account failover and standalone image generation and editing. The proxy preserves native Codex tools and the Lite protocol. See [image endpoints](docs/user-guide.md#原生生图与独立图片接口). |
 | **🛡️ Access control and redaction** | Configure downstream API keys, model permissions, token quotas, concurrency and per-minute/daily limits, IP allowlists, and optional request-scoped sensitive-data redaction. |
 | **📊 Usage observability** | Request logs show the image model, quality, and dimensions for in-chat image calls. Inspect request trends, tokens, cache hits, upstream success rates, first-token latency, TPS, and costs, with 5-minute, hourly, or daily trend intervals available according to the date range. Filter request, mapped, and response models independently, use adaptive column widths in statistics tables, and export Excel files or migration data. |
@@ -180,7 +180,7 @@ Before publishing, run `npm --prefix frontend run build` and commit the complete
 - The service listens on `127.0.0.1` by default. For LAN or public deployments, configure a strong admin password, downstream API keys, and appropriate network access controls.
 - `config.yaml`, OAuth credentials, the SQLite database, trace logs, and LLM records can contain sensitive data. Restrict file access and keep them out of version control.
 - Use `verify_ssl: true` for public HTTPS upstreams.
-- Redaction uses local rules and an incremental cache. The proxy restores ordinary reply text and leaves tool arguments and errors masked. See the [full user guide](docs/user-guide.md#7-安全脱敏).
+- Redaction applies only to request bodies. Headers follow the usual forwarding rules. The proxy restores ordinary reply text and leaves tool arguments and errors masked. See the [full user guide](docs/user-guide.md#7-安全脱敏).
 - Access upstream accounts and APIs only with authorization and in accordance with their service terms.
 
 ## 🤝 Contributing

@@ -42,6 +42,7 @@ from ..services import (
     ApiKeyService,
     AuthenticationService,
     AuthGroupService,
+    CodexModelTestService,
     CodexOAuthService,
     CodexProxyService,
     LLMRecordingService,
@@ -380,6 +381,7 @@ class Application:
             self._ctx,
             codex_oauth_service,
             auth_service,
+            CodexModelTestService(codex_oauth_service, codex_proxy_service, log_service),
         )
         self._model_mapping_controller = ModelMappingController(
             self._ctx,

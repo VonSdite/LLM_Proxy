@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -15,6 +16,7 @@ from flask import Flask
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.application.app_context import AppContext
+from src.config.auth_group_manager import SelectedAuthEntry
 from src.external import LLMProvider
 from src.hooks import BaseHook
 from src.presentation.proxy_controller import ProxyController
@@ -66,6 +68,14 @@ NEGATIVES = {
 class ContactHook(BaseHook):
     """模拟扩展在初次扫描后添加联系人。"""
 
+    def header_hook(self, ctx, headers):
+        return {
+            **headers,
+            "x-auth-token": "hook-token",
+            "X-Custom-Route": "hook-route",
+            "authorization": "Bearer hook-auth",
+        }
+
     def request_guard(self, ctx, body):
         return {**body, "metadata": {"contact": "hook@example.com"}}
 
@@ -96,6 +106,7 @@ class PrivacyBoundaryTests(unittest.TestCase):
         markers = {
             "Cookie": "sample=demo",
             "X-Auth-Token": "example-auth",
+            "X-Custom-Route": "client-route",
             "X-Api-Key": "example-key",
             "X-Access-Token": "example-access",
             "X-Forwarded-For": "192.0.2.1",
@@ -110,6 +121,7 @@ class PrivacyBoundaryTests(unittest.TestCase):
             oauth.add_model("gpt-5.4")
             provider = LLMProvider(
                 name="demo",
+                api_key="server-auth",
                 api="https://example.com/v1/chat/completions",
                 model_list=("demo",),
                 max_retries=1,
@@ -120,15 +132,19 @@ class PrivacyBoundaryTests(unittest.TestCase):
             class Captured(Exception):
                 """准备好请求后停止，避免访问外部服务。"""
 
-            for route in ("provider", "codex"):
+            auth_group = Mock()
+            auth_group.acquire.return_value = SelectedAuthEntry("group", "first", (("X-Group-Key", "group-key"),))
+            mapped = replace(provider, safe_desensitization_enabled=False, api_key=None, auth_group="group")
+            for route in ("provider", "mapping", "codex"):
                 with self.subTest(route=route), patch.object(requests.Session, "send", side_effect=Captured) as send:
                     headers = ProxyController._filter_request_headers(markers)
                     with self.assertRaises(Captured):
-                        if route == "provider":
-                            ProxyService(ctx).proxy_request(
-                                provider,
+                        if route != "codex":
+                            ProxyService(ctx, auth_group).proxy_request(
+                                mapped if route == "mapping" else provider,
                                 {"model": "demo/demo", "messages": [{"role": "user", "content": "sample@example.com"}]},
                                 headers,
+                                force_safe_desensitization=route == "mapping",
                             )
                         else:
                             codex.CodexProxyService(ctx, oauth).proxy_request(
@@ -141,8 +157,17 @@ class PrivacyBoundaryTests(unittest.TestCase):
                                 resolved_target_format="openai_responses",
                             )
                     sent = send.call_args.args[0]
-                    for key, value in markers.items():
-                        self.assertNotEqual(value, sent.headers.get(key))
+                    if route == "codex":
+                        for key in markers:
+                            self.assertNotIn(key, sent.headers)
+                    else:
+                        for key in ("Cookie", "X-Api-Key", "X-Access-Token", "X-Forwarded-For"):
+                            self.assertEqual(sent.headers[key], markers[key])
+                        self.assertEqual(sent.headers["X-Auth-Token"], "hook-token")
+                        self.assertEqual(sent.headers["X-Custom-Route"], "hook-route")
+                        self.assertEqual(sent.headers["Authorization"], "Bearer hook-auth")
+                    if route == "mapping":
+                        self.assertEqual(sent.headers["X-Group-Key"], "group-key")
                     self.assertNotIn("@example.com", str(sent.headers))
                     self.assertNotIn(b"@example.com", sent.body)
                     self.assertIn(b"__LLM_PROXY_REDACTED_", sent.body)

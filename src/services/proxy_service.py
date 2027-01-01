@@ -213,22 +213,11 @@ class ProxyService:
             selected_auth: SelectedAuthEntry | None,
         ) -> tuple[dict[str, str], dict[str, Any], dict[str, Any], HookContext]:
             headers = self._filter_upstream_request_headers(request_headers)
-            if initial_context is not None:
-                sanitized_headers = self._privacy.sanitize_request_headers(headers)
-                if len(sanitized_headers) != len(headers):
-                    self._logger.debug(
-                        "Outbound privacy stripped credential headers: provider=%s",
-                        provider.name,
-                    )
-                headers = sanitized_headers
             headers["content-type"] = "application/json"
-            trusted_headers = {}
             if selected_auth is not None:
-                trusted_headers = selected_auth.headers_mapping()
-                headers = merge_http_headers(headers, trusted_headers)
+                headers = merge_http_headers(headers, selected_auth.headers_mapping())
             elif provider.api_key:
-                trusted_headers = {"authorization": f"Bearer {provider.api_key}"}
-                headers = merge_http_headers(headers, trusted_headers)
+                headers = merge_http_headers(headers, {"authorization": f"Bearer {provider.api_key}"})
 
             def finalize_body(body):
                 nonlocal privacy_context
@@ -254,13 +243,8 @@ class ProxyService:
                 force_upstream_stream=force_nonstream_response,
                 finalize_body=finalize_body if initial_context is not None else None,
             )
-            final_headers = built_request.headers
-            if initial_context is not None:
-                final_headers = merge_http_headers(
-                    self._privacy.sanitize_request_headers(final_headers), trusted_headers
-                )
             return (
-                final_headers,
+                built_request.headers,
                 built_request.original_body,
                 built_request.translated_body,
                 built_request.request_ctx,

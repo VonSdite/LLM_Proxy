@@ -1,4 +1,5 @@
 import { api, download } from './client'
+import type { ModelTestResult } from './providers'
 export interface OAuthModel {
   id: string
   built_in: boolean
@@ -78,6 +79,12 @@ export const OAUTH_READ_TIMEOUT_MS = 60_000
 const base = '/api/oauth/codex'
 const filePath = (name: string) => `${base}/auth-files/${encodeURIComponent(name)}`
 export const oauthApi = {
+  testModel: (model: string, safe_desensitization_enabled: boolean, signal: AbortSignal) =>
+    api<ModelTestResult>(`${base}/test-model`, {
+      method: 'POST',
+      body: { model, safe_desensitization_enabled },
+      signal,
+    }),
   start: (signal?: AbortSignal) =>
     api<{ authorization_url: string; state: string; expires_at: string }>(`${base}/session`, {
       method: 'POST',

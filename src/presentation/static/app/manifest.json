@@ -1,6 +1,6 @@
 {
-  "_DesensitizationHelp-CYfb9Q4S.js": {
-    "file": "assets/DesensitizationHelp-CYfb9Q4S.js",
+  "_DesensitizationHelp-CyjtuQiP.js": {
+    "file": "assets/DesensitizationHelp-CyjtuQiP.js",
     "name": "DesensitizationHelp",
     "imports": [
       "index.html"
@@ -29,7 +29,7 @@
       "_useLifetime-BlcsmgTG.js",
       "_useRequest-CEAD-U-a.js",
       "_ProxySettings-D_PvPLib.js",
-      "_DesensitizationHelp-CYfb9Q4S.js"
+      "_DesensitizationHelp-CyjtuQiP.js"
     ],
     "css": [
       "assets/FeatureSettings-CJCo3i7c.css"
@@ -85,12 +85,19 @@
       "assets/ProxySettings-CElo2zzp.css"
     ]
   },
-  "_format-m8eyupno.js": {
-    "file": "assets/format-m8eyupno.js",
+  "_format-CpRVWz8D.js": {
+    "file": "assets/format-CpRVWz8D.js",
     "name": "format",
     "imports": [
       "index.html",
       "_useLifetime-BlcsmgTG.js"
+    ]
+  },
+  "_oauth-CP-kkpse.js": {
+    "file": "assets/oauth-CP-kkpse.js",
+    "name": "oauth",
+    "imports": [
+      "index.html"
     ]
   },
   "_order-EC_Y1qbP.js": {
@@ -134,7 +141,7 @@
     ]
   },
   "index.html": {
-    "file": "assets/index-B2CHTPfO.js",
+    "file": "assets/index-CSdOzLLG.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -191,7 +198,7 @@
       "index.html",
       "_FeatureSettings-BZN7dv-S.js",
       "_ModelPermissionPicker-DNSVjvr4.js",
-      "_format-m8eyupno.js",
+      "_format-CpRVWz8D.js",
       "_useToggle-DwJ1LO_V.js",
       "_useDraftChanges--bxXeDY7.js",
       "_useLifetime-BlcsmgTG.js"
@@ -214,37 +221,39 @@
     ]
   },
   "src/pages/ModelMappingsPage.vue": {
-    "file": "assets/ModelMappingsPage-BF-y_Yd0.js",
+    "file": "assets/ModelMappingsPage-BCRdjgEq.js",
     "name": "ModelMappingsPage",
     "src": "src/pages/ModelMappingsPage.vue",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
       "_useRequest-CEAD-U-a.js",
-      "_format-m8eyupno.js",
+      "_format-CpRVWz8D.js",
       "_useToggle-DwJ1LO_V.js",
       "_order-EC_Y1qbP.js",
       "_useDraftChanges--bxXeDY7.js",
       "_useLifetime-BlcsmgTG.js",
       "_ModelTestResult-4GBx8i5u.js",
-      "_DesensitizationHelp-CYfb9Q4S.js",
+      "_oauth-CP-kkpse.js",
+      "_DesensitizationHelp-CyjtuQiP.js",
       "_JsonImportDialog--Mcq-dml.js"
     ],
     "css": [
-      "assets/ModelMappingsPage-BmUoQein.css"
+      "assets/ModelMappingsPage-0zH4YmeO.css"
     ]
   },
   "src/pages/OAuthPage.vue": {
-    "file": "assets/OAuthPage-CVMTVS7e.js",
+    "file": "assets/OAuthPage-CJFL08nL.js",
     "name": "OAuthPage",
     "src": "src/pages/OAuthPage.vue",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
       "_FeatureSettings-BZN7dv-S.js",
+      "_oauth-CP-kkpse.js",
       "_useToggle-DwJ1LO_V.js",
       "_useRequest-CEAD-U-a.js",
-      "_format-m8eyupno.js",
+      "_format-CpRVWz8D.js",
       "_useDraftChanges--bxXeDY7.js"
     ],
     "css": [
@@ -260,14 +269,14 @@
       "index.html",
       "_ModelTestResult-4GBx8i5u.js",
       "_useRequest-CEAD-U-a.js",
-      "_format-m8eyupno.js",
+      "_format-CpRVWz8D.js",
       "_useToggle-DwJ1LO_V.js",
       "_order-EC_Y1qbP.js",
       "_JsonImportDialog--Mcq-dml.js",
       "_useDraftChanges--bxXeDY7.js",
       "_useLifetime-BlcsmgTG.js",
       "_ProxySettings-D_PvPLib.js",
-      "_DesensitizationHelp-CYfb9Q4S.js"
+      "_DesensitizationHelp-CyjtuQiP.js"
     ],
     "css": [
       "assets/ProvidersPage-DYGgHkHi.css"
@@ -296,7 +305,7 @@
     "imports": [
       "index.html",
       "_useRequest-CEAD-U-a.js",
-      "_format-m8eyupno.js",
+      "_format-CpRVWz8D.js",
       "_JsonImportDialog--Mcq-dml.js",
       "_FailureBadge-yTJMXTXo.js"
     ],
@@ -312,7 +321,7 @@
     "imports": [
       "index.html",
       "_ModelPermissionPicker-DNSVjvr4.js",
-      "_format-m8eyupno.js",
+      "_format-CpRVWz8D.js",
       "_useToggle-DwJ1LO_V.js",
       "_JsonImportDialog--Mcq-dml.js",
       "_useLifetime-BlcsmgTG.js",

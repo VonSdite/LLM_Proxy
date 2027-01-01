@@ -2,6 +2,7 @@ import { flushPromises, mount, DOMWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { authGroupsApi, providersApi, type ModelTestResult } from '@/api/providers'
 import { mappingsApi, type ModelMapping } from '@/api/model-mappings'
+import { oauthApi } from '@/api/oauth'
 import { providerDraft } from '@/features/providers/provider'
 import MappingDialog from '@/features/model-mappings/MappingDialog.vue'
 import TargetTest from '@/features/model-mappings/TargetTest.vue'
@@ -155,14 +156,24 @@ describe('模型映射目标', () => {
     expect(test.mock.calls[1]![0]).toMatchObject({ auth_entry_id: 'off', api_key: '' })
     wrapper.unmount()
   })
-  it('OAuth 目标显示不支持测试，不伪造失败状态', async () => {
-    vi.spyOn(providersApi, 'list').mockResolvedValue([])
+  it.each(['gpt-5.4', 'codex/gpt-5'])('OAuth 目标 %s 按完整 ID 测试并返回指标', async (model) => {
+    const list = vi.spyOn(providersApi, 'list').mockResolvedValue([])
     const test = vi.spyOn(providersApi, 'test')
-    const wrapper = mount(TargetTest, { props: { model: 'codex/gpt-5' } })
+    const result = {
+      requested_model: model,
+      available: true,
+      first_token_latency_ms: 25,
+      tps: 31,
+      response_model: model,
+      error: null,
+    }
+    const probe = vi.spyOn(oauthApi, 'testModel').mockResolvedValue(result)
+    const wrapper = mount(TargetTest, { props: { model, desensitize: true } })
     await wrapper.get('button').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('性能测试支持 Provider 目标')
-    expect(wrapper.text()).not.toContain('失败')
+    expect(list).toHaveBeenCalledTimes(model.includes('/') ? 1 : 0)
+    expect(probe).toHaveBeenCalledWith(model, true, expect.any(AbortSignal))
+    expect(wrapper.emitted('result')!.at(-1)![0]).toEqual(result)
     expect(test).not.toHaveBeenCalled()
     wrapper.unmount()
   })

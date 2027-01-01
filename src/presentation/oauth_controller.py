@@ -10,7 +10,8 @@ from flask import jsonify, request, send_file
 from flask.typing import ResponseReturnValue
 
 from ..application.app_context import AppContext
-from ..services import AuthenticationService, CodexOAuthAuthenticationError, CodexOAuthService
+from ..services import AuthenticationService, CodexModelTestService, CodexOAuthAuthenticationError, CodexOAuthService
+from ..utils import resolve_client_ip
 from .controller_utils import get_json_object
 from .decorators import require_authentication
 
@@ -23,11 +24,14 @@ class OAuthController:
         ctx: AppContext,
         codex_oauth_service: CodexOAuthService,
         auth_service: AuthenticationService,
+        model_test_service: CodexModelTestService,
     ):
         self._app = ctx.flask_app
         self._logger = ctx.logger
         self._codex_oauth_service = codex_oauth_service
         self._auth_service = auth_service
+        self._config = ctx.config_manager
+        self._model_test_service = model_test_service
         self._register_routes()
 
     def _register_routes(self) -> None:
@@ -57,6 +61,7 @@ class OAuthController:
             auth(self.reset_codex_auth_file_quota)
         )
         self._app.route("/api/oauth/codex/models", methods=["GET"])(auth(self.list_codex_models))
+        self._app.route("/api/oauth/codex/test-model", methods=["POST"])(auth(self.test_codex_model))
         self._app.route("/api/oauth/codex/models", methods=["POST"])(auth(self.add_codex_model))
         self._app.route("/api/oauth/codex/models/restore-builtins", methods=["POST"])(
             auth(self.restore_codex_builtin_models)
@@ -73,6 +78,28 @@ class OAuthController:
         self._app.route("/api/oauth/codex/image-models/<path:model_id>", methods=["DELETE"])(
             auth(self.delete_codex_image_model)
         )
+
+    def test_codex_model(self) -> ResponseReturnValue:
+        try:
+            payload = get_json_object()
+            ip_address = resolve_client_ip(
+                request.headers,
+                request.remote_addr,
+                real_ip_enabled=self._config.is_real_client_ip_enabled(),
+                real_ip_header=self._config.get_real_client_ip_header(),
+            )
+            return jsonify(
+                self._model_test_service.test_model(
+                    payload.get("model", ""),
+                    ip_address=ip_address,
+                    desensitize=payload.get("safe_desensitization_enabled", False),
+                )
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except Exception as exc:
+            self._logger.error("Error testing Codex model: %s", exc)
+            return jsonify({"error": "Codex model test failed"}), 500
 
     def create_codex_session(self) -> ResponseReturnValue:
         try:

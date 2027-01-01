@@ -94,8 +94,20 @@ const columns: TableColumn[] = [
   },
   { key: 'enabled', label: '启用', width: 80, fixed: true },
   { key: 'result', label: '结果', width: 80, fixed: true },
-  { key: 'latency', label: '首字延迟', width: 130, fixed: true, help: modelTtftHelp },
-  { key: 'tps', label: 'TPS', width: 110, fixed: true, help: modelTpsHelp },
+  {
+    key: 'latency',
+    label: '首字延迟',
+    width: 130,
+    fixed: true,
+    help: [...modelTtftHelp, 'Codex OAuth 从开始调度账号时计时，包含账号切换。图片测试显示 —。'],
+  },
+  {
+    key: 'tps',
+    label: 'TPS',
+    width: 110,
+    fixed: true,
+    help: [...modelTpsHelp, 'Codex OAuth 的总耗时包含账号选择与重试。'],
+  },
   { key: 'actions', label: '操作', width: 155 },
 ]
 function editModels() {
@@ -285,7 +297,10 @@ const dirty = useDraftChanges(() => ({
       <UiListToolbar :selecting="selected.length > 0">
         <template #actions>
           <h2>目标模型</h2>
-          <UiHelpPopover label="优先级说明">
+          <UiHelpPopover label="目标优先级与测试说明">
+            <p>
+              测试直接请求目标，消耗上游额度。Codex 图片模型会实际生成一张测试图，质量设为 low。
+            </p>
             <p>
               数字越大越先选择；相同优先级按列表顺序选择，拖动可调整顺序。粘滞策略有可用的当前目标时继续使用该目标。
             </p>
@@ -425,6 +440,7 @@ const dirty = useDraftChanges(() => ({
                 }
               "
               :model="target.model_id"
+              :desensitize="draft.safe_desensitization_enabled"
               :disabled="busy || unavailable(target)"
               @loading="$event ? testing.add(target.key) : testing.delete(target.key)"
               @result="

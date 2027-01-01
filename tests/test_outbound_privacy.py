@@ -476,26 +476,6 @@ class OutboundPrivacyServiceTests(unittest.TestCase):
         self.assertEqual(original_text, result.context.restore_text(content))
         self.assertEqual(original_text, result.context.restore_text(f"echo {content}")[len("echo ") :])
 
-    def test_sanitize_request_headers_strips_client_credentials(self) -> None:
-        service = OutboundPrivacyService()
-        headers = {
-            "Content-Type": "application/json",
-            "Cookie": "sessionid=abc123",
-            "x-api-key": "sk-test-1234567890",
-            "X-Goog-Api-Key": "AIzaTestKey1234567890abcdefghij",
-            "User-Agent": "curl/8.0",
-        }
-
-        filtered = service.sanitize_request_headers(headers)
-
-        self.assertEqual(
-            {
-                "Content-Type": "application/json",
-                "User-Agent": "curl/8.0",
-            },
-            filtered,
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

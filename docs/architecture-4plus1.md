@@ -88,13 +88,13 @@ downstream request
   -> optional model mapping strategy target selection
   -> resolve route model key to upstream model id
   -> strip downstream Authorization from upstream headers
-  -> optional scoped privacy scan and client header filtering
+  -> optional scoped request body privacy scan
   -> auth header resolve (api_key or auth_group + auth_entry)
   -> header_hook
   -> translator.translate_request()
   -> request_guard
   -> usage request enrichment
-  -> optional final payload and header review
+  -> optional final request body review
   -> provider protocol signing
   -> executor
   -> decoder
@@ -260,7 +260,9 @@ decoder
   - `SelectedModelMappingTarget` 携带所选目标及映射与目标合并后的脱敏标志。请求回退到其他目标时，已经生效的保护持续到请求结束
 - `OAuthController`
   - 暴露 Codex OAuth 登录、回调提交、认证文件列表、启停、JSON/ZIP 导入、ZIP 导出、归档删除与 Codex 配额刷新接口
-  - 暴露 Codex 文本模型、图片模型、默认图片模型和添加内置模型目录接口
+  - 暴露 Codex 文本模型、图片模型、默认图片模型、添加内置模型目录和单目标测试接口
+- `CodexModelTestService`
+  - 检查本地目录，通过 `CodexProxyService` 调用文本流或独立图片生成接口。使用 `RequestObservation` 收集用量与计时，成功时通过 `LogService` 记录账号归属和请求统计
 - `CodexOAuthService`
   - 生成 Codex OAuth PKCE 授权链接，使用本机回调地址、S256 和客户端来源标识。授权码通过表单提交，令牌刷新使用 JSON 并区分到期刷新和认证错误恢复
   - 使用回调 URL 换取 token 并写入本地认证文件
@@ -287,7 +289,7 @@ decoder
   - 通过 HTTP Responses / SSE 处理原生 Codex 请求，透传轮次、窗口、线程和流排除字段，保留客户端的并行工具选项、加密输出和 Lite 标记。客户端为已识别的 Codex 工具时保留其 User-Agent，其他请求使用代理版本标识。上游认证头来自候选 OAuth 账号
   - `src/presentation/codex_request.py` 在客户端鉴权后解码 Responses 和 Compact 请求中的单帧 Zstandard JSON。解码使用原生线程池，限制传输和解压大小各 256 MiB、窗口 128 MiB，向上游转发 JSON 时清除压缩标记
   - `src/translators/codex_images.py` 识别顶层和 `additional_tools` 中的客户端生图工具，包括命名空间、独立函数及 Code Mode 的 `exec` 声明。Lite 请求保留协议标记、工具声明位置和推理上下文，工具执行和图片保存由客户端负责。
-  - 启用安全脱敏时，Codex 会话标识按调用身份和所选账号转换为不含原文的稳定标识，两个会话请求头与 `prompt_cache_key` 共用同一结果
+  - Codex 文本与图片请求头的选择规则独立于脱敏开关。启用脱敏时，正文缓存键参与内容检查，正文元数据中的备用会话标识按调用身份转换为稳定假名
   - 会话标识优先采用 `prompt_cache_key`，其后采用 `Session-Id`、`Session_id`、`Thread-Id` 或 Claude metadata 中的 session；缺少标识时为当前请求生成 UUID，账号切换和认证重试复用同一标识
   - 上游 `prompt_cache_key`、`Session-Id` 和 `Session_id` 使用同一会话标识，`X-Codex-Routing-Hint` 采用最终上游模型和服务档位
   - `service_tier=fast` 规范化为 `priority`，同时支持 `ultrafast`；保留搜索来源 include 和 `stream_options.reasoning_summary_delivery`
@@ -327,7 +329,7 @@ decoder
 - `ProxyService`
   - 组装整条代理链路
   - 根据当前请求所处接口选择 translator 和 encoder
-  - Provider 开启 `safe_desensitization_enabled`（或请求经开启脱敏的模型映射路由，`force_safe_desensitization` 生效）时，按请求作用域识别敏感区间，仅透传必要的协议头。协议转换与 Hook 处理后复核最终报文，服务端认证头按当前选中的凭据注入，恢复仅针对下游展示正文
+  - Provider 开启 `safe_desensitization_enabled` 或模型映射启用 `force_safe_desensitization` 时，按请求作用域识别正文中的敏感区间。协议转换与 `request_guard` 处理后复核最终正文，恢复仅针对下游展示正文。请求头按统一流程执行协议过滤、凭据注入和 `header_hook`，独立于脱敏开关
   - Provider 开启 `force_upstream_stream` 且下游非流式时，强制上游请求使用流式并选择聚合响应路径
   - 在下游流提交前管理 Provider 上游 transport 失败和原生流聚合失败的最大尝试次数
   - 聚合失败时重新选择 Auth Entry，并把推断出的尝试状态提供给 Hook 重试上下文和 Auth Group 运行态
@@ -713,7 +715,11 @@ SQLite 表：
 
 已启用的映射 ID 可以与当前 Codex OAuth 文本、Codex OAuth 图片模型 ID 重复；创建和更新都允许使用同名 ID，数据平面按自定义映射路由。已禁用映射保留定义、目标顺序和模型权限记录，不参与路由或可用模型目录。`/v1/models` 将生效的同名条目标记为模型映射，并保留映射能力信息。底层目标从目录消失时标记为不可用，编辑器支持重新选择模型 ID 或删除目标；原 ID 保留期间维持原优先级和启停状态。弹窗中的目标行直接删除，编辑内容在保存后生效；整条映射的删除操作保留行内确认。
 
-目标行的性能测试复用 `POST /api/providers/test-models`，展示可用性、首字延迟、TPS 和错误详情。测试使用所选 Provider 的配置、真实上游模型 ID 和 Auth Entry；Auth Group 默认选择首个启用条目，支持在行内调整测试凭据。该测试能力面向 Provider 目标；OAuth 目标使用对应调用接口验证。测试结果仅保留在当前编辑弹窗中，与映射的启停、冷却和自动禁用状态独立。更换模型 ID、删除目标行或关闭弹窗时清理测试状态，已失效请求的结果不回填到新目标。
+目标行支持单测和批量顺序测试，展示可用性、首字延迟、TPS 和错误详情。Provider 目标通过 `POST /api/providers/test-models` 使用所选 Provider 的配置、真实上游模型 ID 和 Auth Entry。Auth Group 默认选择首个启用条目，支持在行内调整测试凭据。
+
+Codex OAuth 目标通过管理端 `POST /api/oauth/codex/test-model` 提交完整 `model` 和映射草稿的 `safe_desensitization_enabled`，服务端使用固定测试内容和现有账号调度。文本流需要有效输出和终止事件。图片测试以 `quality=low` 请求生成图片，管理端仅接收指标和状态。文本与图片目录同名时优先文本。测试总时限为 1200 秒，包含账号选择和重试。
+
+两类测试均直接调用目标，与映射的启停、冷却和自动禁用状态独立。更换模型 ID、删除目标行或关闭弹窗时清理行内测试状态，已失效请求的结果不回填到新目标。
 
 Provider、模型映射、API Key、用户、Auth Group 运行态和统计表使用共享 `UiTable`。列宽独立调整，表格超出容器时内部横向滚动；配置 `storageKey` 的表格将列宽持久保存至 `table-widths:*`，其余表格使用当前组件内状态。表头分隔条支持鼠标拖动和键盘左右键。Provider 弹窗模型使用同一表格，映射目标使用 `UiSortableList`；两者均使用稳定行 ID、拖动和上下移动按钮。
 
@@ -761,7 +767,7 @@ Provider 公共配置字段只有：
   - 默认值为 `false`
   - 启用后，普通 Provider 数据面请求体在 translator 前执行规则型敏感信息替换
   - Provider 与 Codex OAuth 在进程内按调用身份、上游、模型和协议派生密钥。脱敏服务用带密钥的 BLAKE2s 根据类型、分配序号和原文生成 12 位十六进制后缀，保持相同历史的出站前缀稳定。遇到手机号规则命中或与请求中的现有占位符冲突时，按固定顺序派生其他后缀
-  - 原文映射限于单次请求，Provider 每次重试独立复核 Hook 和翻译结果。普通、聚合及流式响应仅在展示文本中还原原文。工具参数、错误、签名和密文保持隔离
+  - 原文映射限于单次请求，Provider 每次重试独立复核翻译与 `request_guard` 产生的正文。普通、聚合及流式响应仅在展示文本中还原原文。工具参数、错误、签名和密文保持隔离
   - 规则覆盖结构化字段和文本中的密码与中英文口令赋值（含环境变量风格）、AK/SK、Token、常见云厂商与 SaaS 密钥前缀、Authorization、Cookie、私钥与 SSH 公钥、连接串内嵌凭据、Webhook URL、CLI 密码参数、邮箱、手机号、身份证号、银行卡号和 IP 地址
 - 系统设置 `oauth.safe_desensitization_enabled`
   - 默认值为 `false`，在 `/settings` OAuth 区域或配置文件中切换
@@ -971,6 +977,7 @@ OAuth 管理页始终提供顶层 `OAuth` 导航项，页面直接展示 Codex �
   - `POST /api/oauth/codex/session`
   - `POST /api/oauth/codex/callback`
   - `GET /api/oauth/codex/models`
+  - `POST /api/oauth/codex/test-model`
   - `POST /api/oauth/codex/models`
   - `POST /api/oauth/codex/models/restore-builtins`
   - `DELETE /api/oauth/codex/models/<model_id>`

@@ -1,6 +1,59 @@
 import { expect, test } from '../browser-test'
 import { mockAdmin } from '../browser-fixtures'
 
+test('映射逐行测试 Codex 文本和图片模型并显示结果', async ({ page }) => {
+  await mockAdmin(page)
+  const models = ['gpt-5.4', 'gpt-image-1']
+  await page.route('**/api/model-mappings', (route) =>
+    route.fulfill({
+      json: {
+        enabled: true,
+        available_targets: models,
+        model_mappings: [
+          {
+            id: 'smart',
+            enabled: true,
+            strategy: 'highest_priority',
+            cooldown_seconds_on_429: 60,
+            safe_desensitization_enabled: true,
+            targets: models.map((model_id) => ({ model_id, enabled: true, priority: 1 })),
+          },
+        ],
+      },
+    }),
+  )
+  const requests: unknown[] = []
+  await page.route('**/api/oauth/codex/test-model', (route) => {
+    const body = route.request().postDataJSON()
+    requests.push(body)
+    const text = body.model === models[0]
+    return route.fulfill({
+      json: {
+        requested_model: body.model,
+        available: text,
+        first_token_latency_ms: text ? 45 : null,
+        tps: text ? 32 : null,
+        response_model: text ? body.model : null,
+        error: text ? null : 'No available Codex OAuth account',
+      },
+    })
+  })
+  await page.goto('/model-mappings')
+  await page.getByRole('button', { name: '编辑模型映射 smart', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '编辑模型映射', exact: true })
+  await dialog.getByRole('checkbox', { name: '选择当前列表', exact: true }).click()
+  await dialog
+    .getByRole('region', { name: '批量操作' })
+    .getByRole('button', { name: '测试' })
+    .click()
+  await expect(dialog.getByText('45 ms', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('32 tok/s', { exact: true })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: '模型测试失败原因' })).toContainText(
+    'No available Codex OAuth account',
+  )
+  expect(requests).toEqual(models.map((model) => ({ model, safe_desensitization_enabled: true })))
+})
+
 test('映射多选测试逐行执行，仅锁定当前目标', async ({ page }) => {
   await mockAdmin(page)
   const requests: string[] = []

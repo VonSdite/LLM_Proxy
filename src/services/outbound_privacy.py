@@ -198,16 +198,6 @@ class OutboundPrivacyService:
         context.scan_ms = (perf_counter() - started) * 1000
         return OutboundPrivacyResult(body=sanitized, context=context)
 
-    @staticmethod
-    def sanitize_request_headers(headers: Mapping[str, str]) -> dict[str, str]:
-        """仅透传必要的协议头，认证由服务端另行注入。"""
-        allowed = {"accept", "content-type", "user-agent", "anthropic-version", "anthropic-beta", "openai-beta"}
-        return {
-            k: v
-            for k, v in headers.items()
-            if k.lower() in allowed and isinstance(v, str) and len(v) <= 512 and not detect_spans(v)
-        }
-
 
 def _sanitize_value(value: Any, context: OutboundPrivacyContext, *, path: tuple[str, ...]) -> Any:
     if isinstance(value, Mapping):

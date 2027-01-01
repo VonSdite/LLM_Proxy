@@ -105,6 +105,40 @@ class CodexNativeImageTests(unittest.TestCase):
         self.assertEqual("delta.sequence_number", headers["X-Codex-Exclude-Stream-Fields"])
         self.assertNotIn("Content-Encoding", headers)
 
+    def test_body_privacy_keeps_codex_text_and_image_headers(self):
+        headers = {
+            "Session-Id": "client-session",
+            "Thread-Id": "thread-id",
+            "X-Codex-Image-Turn-Id": "image-turn-id",
+            "X-Codex-Turn-Metadata": "turn-metadata",
+            "X-Codex-Turn-State": "turn-state",
+            "X-Client-Request-Id": "client-id",
+            "User-Agent": "codex_vscode/0.177.3",
+            "Originator": "codex_vscode",
+            LITE_HEADER: "true",
+        }
+        contact = "sample@example.com"
+
+        def capture(enabled):
+            with patch.object(self.config, "is_oauth_safe_desensitization_enabled", return_value=enabled):
+                text_body, text_headers = self.responses(
+                    {"input": contact, "metadata": {"session_id": "body-session"}},
+                    headers=headers,
+                )
+                self.post.return_value = make_response()
+                response = self.client.post("/v1/images/generations", json={"prompt": contact}, headers=headers)
+                self.assertEqual(200, response.status_code)
+                image = self.post.call_args.kwargs
+                self.assertEqual(not enabled, contact in str(text_body))
+                self.assertEqual(not enabled, contact in image["json"]["prompt"])
+                self.assertEqual("client-session", text_body["prompt_cache_key"])
+                return text_headers, image["headers"]
+
+        original = capture(False)
+        self.assertEqual(original, capture(True))
+        self.assertEqual("client-session", original[0]["Session-Id"])
+        self.assertEqual("image-turn-id", original[1]["X-Codex-Image-Turn-Id"])
+
     def test_standard_client_tools_are_not_duplicated(self):
         for tool in [
             EXEC_TOOL,

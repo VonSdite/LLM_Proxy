@@ -254,6 +254,7 @@ test('Provider JSON 文件导入、所选导出与批量禁用保留请求范围
 })
 
 test('OAuth 卡片刷新、重置确认和所选导出遵循现有请求链路', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-11-06T10:00:00Z'))
   const fixture = await mockAdmin(page)
   const reads: string[] = []
   let consume: unknown
